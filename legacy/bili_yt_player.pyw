@@ -81,7 +81,7 @@ P_PARAM_RE = re.compile(r"[?&]p=(\d+)")  # 分 P 参数
 
 
 class App:
-    def __init__(self):
+    def __init__(self, initial_url: str | None = None):
         self.root = tk.Tk()
         self.root.title(version.WINDOW_TITLE)
         self.root.geometry("480x420")
@@ -96,6 +96,7 @@ class App:
         self.running = False
         self.task_queue: queue.Queue = queue.Queue()
         self.recent_ids: deque[str] = deque(maxlen=20)
+        self._initial_url = initial_url
 
         if ENV_PATH.exists():
             load_dotenv(ENV_PATH)
@@ -470,6 +471,10 @@ class App:
             return
         self.running = True
         app_log.log("[+] 剪贴板监听已启动（初始化完成）")
+        # 若由 biliyt:// 协议冷启动唤起，先入队首条链接（同时记入 recent_ids，防与剪贴板重复起播）
+        if self._initial_url:
+            url, self._initial_url = self._initial_url, None
+            self._enqueue_text(url)
         # 监听线程：轻量，只读剪贴板 + 正则匹配 → 入队
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
@@ -495,21 +500,27 @@ class App:
                 return (type_name, m.group(1), None)
         return None
 
+    def _enqueue_text(self, text: str) -> bool:
+        """从文本提取链接并去重入队，返回是否成功入队。"""
+        result = self._match_link(text)
+        if not result:
+            return False
+        _type, raw_id, extra = result
+        # 去重键：B 站升级为 {bvid}_p{p}，避免切换分 P 被误拦截
+        if _type == "bili":
+            dedup_key = f"bili:{raw_id}_p{extra}"
+        else:
+            dedup_key = f"{_type}:{raw_id}"
+        if dedup_key not in self.recent_ids:
+            self.recent_ids.append(dedup_key)
+            self.task_queue.put((_type, raw_id, extra))
+            return True
+        return False
+
     def _monitor_loop(self):
         """监听线程：只做剪贴板读取 + 正则匹配，检测到新链接就入队，不做任何网络请求。"""
         while self.running:
-            text = _read_clipboard()
-            result = self._match_link(text)
-            if result:
-                _type, raw_id, extra = result
-                # 去重键：B 站升级为 {bvid}_p{p}，避免切换分 P 被误拦截
-                if _type == "bili":
-                    dedup_key = f"bili:{raw_id}_p{extra}"
-                else:
-                    dedup_key = f"{_type}:{raw_id}"
-                if dedup_key not in self.recent_ids:
-                    self.recent_ids.append(dedup_key)
-                    self.task_queue.put((_type, raw_id, extra))
+            self._enqueue_text(_read_clipboard())
             time.sleep(0.3)
 
     def _worker_loop(self):
@@ -677,21 +688,149 @@ def _read_clipboard() -> str:
     return ""
 
 
-def _ensure_single_instance():
-    """单实例守卫：已有实例在运行时，把它提到前台并退出当前进程。
+# =============================================================================
+# biliyt:// 自定义协议自动注册与自接管（免安装.bat / 搬家自愈）
+# 打包版 exe 每次启动自动把 HKCU\Software\Classes\biliyt 指向自身，免管理员权限。
+# 网页油猴按钮触发 biliyt://open?url=... 时：
+#   - 已有实例运行：把 URL 写入剪贴板后秒退（不抢焦点），由已运行实例 0.3s 内捡起播放；
+#   - 未运行：直接作为主实例冷启动，初始化完毕后立即入队播放。
+# =============================================================================
 
-    防止双击/三击启动出多个实例——多个实例会读到同一条剪贴板链接，
-    各自唤起一个 mpv 重复播放。
-    """
+_PROTOCOL = "biliyt"
+_HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+
+
+def _parse_protocol_url(argv=None) -> tuple[bool, str | None]:
+    """解析命令行里的 biliyt://open?url=...，只放行 http(s)://，返回 (是否含协议参数, 合法URL)。"""
+    from urllib.parse import urlparse, parse_qs, unquote
+    argv = list(sys.argv if argv is None else argv)
+    saw_proto = False
+    for arg in argv[1:]:
+        if not isinstance(arg, str):
+            continue
+        if arg.lower().startswith(f"{_PROTOCOL}://"):
+            saw_proto = True
+            qs = parse_qs(urlparse(arg).query)
+            raw = (qs.get("url") or [""])[0]
+            u = unquote(raw).strip()
+            if _HTTP_URL_RE.match(u):
+                return True, u
+    return saw_proto, None
+
+
+def _write_clipboard(text: str) -> bool:
+    """用原生 Win32 API 写剪贴板（CF_UNICODETEXT），供热唤起时把链接转交给已运行实例。"""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    import ctypes.wintypes
+    k32 = ctypes.windll.kernel32
+    u32 = ctypes.windll.user32
+    wintypes = ctypes.wintypes
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    k32.GlobalAlloc.restype = wintypes.HANDLE
+    k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [wintypes.HANDLE]
+    k32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    k32.GlobalFree.argtypes = [wintypes.HANDLE]
+    u32.SetClipboardData.restype = wintypes.HANDLE
+    u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+    opened = False
+    for _ in range(12):
+        if u32.OpenClipboard(0):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return False
+    try:
+        u32.EmptyClipboard()
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        h_mem = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not h_mem:
+            return False
+        ptr = k32.GlobalLock(h_mem)
+        if not ptr:
+            k32.GlobalFree(h_mem)
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        k32.GlobalUnlock(h_mem)
+        if not u32.SetClipboardData(CF_UNICODETEXT, h_mem):
+            k32.GlobalFree(h_mem)
+            return False
+        return True
+    finally:
+        u32.CloseClipboard()
+
+
+def _ensure_protocol_registered(exe_path: str | None = None, force: bool = False) -> bool:
+    """静默把 biliyt:// 注册到当前 exe（HKCU，免管理员；仅打包版自动执行，源码态不碰注册表）。"""
+    if sys.platform != "win32":
+        return False
+    if not force and not getattr(sys, "frozen", False):
+        return False
+    try:
+        import winreg
+        target = str(Path(exe_path or sys.executable).resolve())
+        want_cmd = f'"{target}" "%1"'
+        base = f"Software\\Classes\\{_PROTOCOL}"
+        cmd_key = base + "\\shell\\open\\command"
+        # 已指向当前 exe 则跳过写入，减少不必要的注册表写操作
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cmd_key) as k:
+                cur, _ = winreg.QueryValueEx(k, "")
+                if str(cur).strip().lower() == want_cmd.lower():
+                    return True
+        except OSError:
+            pass
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, base, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:BiliYTPlayer Protocol")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cmd_key, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, want_cmd)
+        app_log.log(f"[+] 已自动注册 {_PROTOCOL}:// -> {target}")
+        return True
+    except Exception:
+        return False
+
+
+def _unregister_protocol() -> bool:
+    """注销 HKCU 下的 biliyt:// 协议。"""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    base = f"Software\\Classes\\{_PROTOCOL}"
+    removed = False
+    for sub in (base + "\\shell\\open\\command", base + "\\shell\\open", base + "\\shell", base):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+            removed = True
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+    return removed
+
+
+def _ensure_single_instance(launch_url: str | None = None):
+    """单实例守卫：已有实例在运行时，热唤起直接转发剪贴板并静默退出；普通重开则提至前台。"""
     if sys.platform != "win32":
         return
     import ctypes
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     ERROR_ALREADY_EXISTS = 183
     # 句柄存到全局，随进程生命周期存在；进程退出后由系统回收
     global _INSTANCE_MUTEX
     _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\BiliYTPlayer_SingleInstance")
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        if launch_url:
+            # 网页一键唤起且主实例已在运行：写剪贴板交给主实例捡起，不弹主窗抢焦点
+            _write_clipboard(launch_url)
+            sys.exit(0)
         try:
             user32 = ctypes.windll.user32
             hwnd = user32.FindWindowW(None, version.WINDOW_TITLE)
@@ -710,9 +849,32 @@ if __name__ == "__main__":
     app_log.log("=" * 64)
     app_log.log(f"=== 启动 v{version.VERSION} frozen={getattr(sys, 'frozen', False)} "
                 f"python={sys.version.split()[0]} ===")
-    _ensure_single_instance()
+    if "--unregister-protocol" in sys.argv[1:]:
+        ok = _unregister_protocol()
+        if sys.platform == "win32" and "--silent" not in sys.argv[1:]:
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    "已注销 biliyt:// 协议。" if ok else "未找到已注册的 biliyt:// 协议。",
+                    "BiliYTPlayer", 0x40,
+                )
+            except Exception:
+                pass
+        sys.exit(0)
+    if "--register-protocol" in sys.argv[1:]:
+        _ensure_protocol_registered(force=True)
+        sys.exit(0)
+
+    saw_proto, launch_url = _parse_protocol_url(sys.argv)
+    if saw_proto and not launch_url:
+        # 收到非法协议参数（如 file://、cmd://），直接丢弃退出
+        sys.exit(0)
+
+    _ensure_single_instance(launch_url=launch_url)
+    _ensure_protocol_registered()
     try:
-        App()
+        App(initial_url=launch_url)
         tk.mainloop()
     except Exception:
         import traceback

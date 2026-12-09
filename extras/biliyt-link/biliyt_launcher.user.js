@@ -2,7 +2,7 @@
 // @name         ⚡ BiliYTPlayer 一键 MPV 播放
 // @name:zh-CN   ⚡ BiliYTPlayer 一键 MPV 播放
 // @namespace    https://github.com/shanjingxiaoyu/BILIYT-Player
-// @version      1.1.1
+// @version      1.1.2
 // @updateURL    https://cdn.jsdelivr.net/gh/shanjingxiaoyu/BILIYT-Player@main/extras/biliyt-link/biliyt_launcher.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/shanjingxiaoyu/BILIYT-Player@main/extras/biliyt-link/biliyt_launcher.user.js
 // @description  在 B 站 / YouTube 视频页注入可拖动的悬浮按钮：一键复制当前链接并唤起本地 BiliYTPlayer 播放（biliyt:// 协议）。
@@ -77,17 +77,26 @@
     `#${TOAST_ID}.show{opacity:1; transform:translateY(0)}`,
     `#${TOAST_ID}.err{background:rgba(224,90,90,.95)}`,
   ].join('\n');
-  document.head.appendChild(style);
+  (document.head || document.documentElement).appendChild(style);
 
-  // ---------- 创建按钮（圆形 SVG 播放图标） ----------
+  // ---------- 创建按钮（原生 SVG DOM，兼容 YouTube / Edge Trusted Types 策略） ----------
   const btn = document.createElement('button');
   btn.id = BTN_ID;
   btn.type = 'button';
   btn.title = '点击唤起 BiliYTPlayer｜按住拖动可移动位置';
   btn.setAttribute('aria-label', '点击唤起 BiliYTPlayer，或拖动移动位置');
-  btn.innerHTML =
-    '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">' +
-    '<path d="M8 5.2v13.6L19 12 8 5.2z" fill="#fff"/></svg>';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '22');
+  svg.setAttribute('height', '22');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const svgPath = document.createElementNS(SVG_NS, 'path');
+  svgPath.setAttribute('d', 'M8 5.2v13.6L19 12 8 5.2z');
+  svgPath.setAttribute('fill', '#fff');
+  svg.appendChild(svgPath);
+  btn.appendChild(svg);
   btn.style.display = 'none';
   document.body.appendChild(btn);
 
@@ -240,23 +249,25 @@
     });
   }
 
-  // ---------- 唤起本地软件（自定义协议） ----------
+  // ---------- 唤起本地软件（自定义协议，同步 <a> 保留用户点击手势） ----------
   function triggerProtocol(url) {
     const protoUrl = PROTOCOL + '://open?url=' + encodeURIComponent(url);
-    // 用隐藏 iframe 触发，避免干扰 B 站 / YouTube 的 SPA 路由
-    const iframe = document.createElement('iframe');
-    iframe.style.display = 'none';
-    iframe.src = protoUrl;
-    document.body.appendChild(iframe);
-    setTimeout(() => { iframe.remove(); }, 2000);
+    // 用临时 <a> 同步触发自定义协议，避免新版 Edge/Chrome 静默拦截异步隐藏 iframe 外链
+    const a = document.createElement('a');
+    a.href = protoUrl;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { a.remove(); }, 1000);
   }
 
-  // ---------- 三步点击：复制 → 唤起 → 反馈 ----------
+  // ---------- 同步唤起 + 并行复制兜底 ----------
   function launch() {
     const url = location.href;
+    // 必须在点击同步栈内先触发协议，避免 Promise 异步回调丢失 user activation
+    triggerProtocol(url);
     copyText(url).then((ok) => {
-      triggerProtocol(url);
-      showToast(ok ? '已复制 ✓ 正在唤起播放器…' : '正在唤起播放器…（复制失败）', ok);
+      showToast(ok ? '已唤起播放器 ✓（链接已复制）' : '正在唤起播放器…', true);
     });
   }
 
