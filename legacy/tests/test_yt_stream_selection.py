@@ -304,6 +304,24 @@ def main():
     check("老卡真实码率反转场景必选 H.264（绝不选 VP9/VP9.2 HDR）",
           r_inv["video_url"] == "https://cdn.example/inv_avc", r_inv.get("vdesc"))
 
+    # 老卡分辨率下限保护：AVC 仅剩 360p (itag18) 而 VP9 有 1080p 时，放开不把老卡锁死在 360p
+    old_gpu_360_only_info = {
+        "title": "Old GPU AVC 360p Only Fallback",
+        "formats": [
+            {"format_id": "18", "width": 640, "height": 360, "fps": 30, "tbr": 500,
+             "vcodec": "avc1.42001E", "acodec": "mp4a.40.2",
+             "protocol": "https", "url": "https://cdn.example/avc_360"},
+            {"format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3200,
+             "vcodec": "vp9", "acodec": "none",
+             "protocol": "https", "url": "https://cdn.example/vp9_1080"},
+            {"format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128,
+             "protocol": "https", "url": "https://cdn.example/a"},
+        ],
+    }
+    r_360_guard = D.pick_yt_streams(old_gpu_360_only_info, p_1080_avc)
+    check("老卡场景 AVC 仅剩 360p 且 VP9 有 1080p 时放开不锁死 360p",
+          r_360_guard["video_url"] == "https://cdn.example/vp9_1080", r_360_guard.get("vdesc"))
+
     fmt_1080 = D.build_ytdl_format(p_1080_avc)
     check("1080p 老卡 ytdl-format 使用长边包围盒 [width<=1920][height<=1920] 且优先 avc1 排除 av01/vp9",
           "[width<=1920][height<=1920]" in fmt_1080

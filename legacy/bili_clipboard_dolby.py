@@ -1937,7 +1937,10 @@ def pick_yt_streams(info: dict, profile: dict | None = None) -> dict:
     if not p.get("vp9_hwdec"):
         avc_only = [f for f in candidates if _yt_codec_family(f.get("vcodec")) == "avc"]
         if avc_only:
-            candidates = avc_only
+            max_avc_s = max(_fmt_short_side(f) for f in avc_only)
+            max_cand_s = max(_fmt_short_side(f) for f in candidates)
+            if max_avc_s >= 720 or max_avc_s >= max_cand_s:
+                candidates = avc_only
 
     # 3) 联合降序：短边分辨率 → HDR → 高帧率档(显示器>35Hz时) → 直链协议 → 等效码率/编码决胜
     #    说明：在同分辨率/HDR/帧率下按等效码率（考虑 AV1 1.35x / VP9 1.15x 压缩效率）画质优先决策，
