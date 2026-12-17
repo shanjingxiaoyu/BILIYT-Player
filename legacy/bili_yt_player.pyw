@@ -630,14 +630,45 @@ class App:
         self._play_dash(platform, label, bvid, cid, title, pgc=(kind != "bili"))
 
     def _play_yt(self, ytid):
-        from bili_clipboard_dolby import launch_player, clear_episode_state
+        from bili_clipboard_dolby import (
+            launch_player, clear_episode_state, resolve_yt_play,
+        )
         # YouTube 没有剧集概念：必须清掉上一部 B 站视频的剧集上下文，
         # 否则 YouTube 播完 / 按 Ctrl+→ 会跳到上一部 B 站视频的下一集（P0-1）。
         clear_episode_state()
         url = f"https://www.youtube.com/watch?v={ytid}"
-        self._log(f"    唤起播放器: {url[:60]}...")
         try:
-            launch_player(self.player_path, url, url, log=self._log)
+            res = resolve_yt_play(url, log=self._log)
+            if not res.get("ok"):
+                return
+            title = res.get("title") or url
+            if res.get("direct"):
+                self._add_history(
+                    "YouTube", ytid, title,
+                    res.get("vdesc", "YouTube"), res.get("adesc", "默认音频"),
+                )
+                launch_player(
+                    self.player_path,
+                    res["video_url"],
+                    title,
+                    audio_url=res.get("audio_url"),
+                    log=self._log,
+                    http_headers=res.get("http_headers"),
+                    http_proxy=res.get("mpv_proxy"),
+                    sub_urls=res.get("sub_urls"),
+                    direct=True,
+                )
+            else:
+                self._log(f"    唤起播放器(ytdl_hook): {title[:60]}...")
+                launch_player(
+                    self.player_path, url, title,
+                    log=self._log,
+                    ytdl_format=res.get("ytdl_format"),
+                    http_proxy=res.get("mpv_proxy"),
+                    ytdlp_proxy=res.get("ytdlp_proxy"),
+                    skip_throttle_probe=res.get("skip_throttle_probe", False),
+                    force_android=res.get("force_android", False),
+                )
         except Exception as e:
             self._log(f"    [!] YT launch 失败: {e}")
 

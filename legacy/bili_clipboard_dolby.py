@@ -1499,6 +1499,688 @@ def _probe_url_range(url: str, start: int, end: int, proxy: str,
         return 0
 
 
+# ---- 设备硬件自适应探测 & YouTube 主动选流配比 ----------------------------
+# 对齐 B 站 pick_dolby_streams() 的选流哲学：不再让 yt-dlp 盲拉 4K 默认流，
+# 而是根据当前设备的物理显示分辨率 + 显卡硬解能力（AV1 / VP9 / H.264）动态配比：
+#   1. 分辨率上限按屏幕短边分档：4K(>=2000)→2160p / 2K(>=1350)→1440p / 其余→1080p
+#   2. 编码权重按显卡硬解能力自适应：
+#        AV1 硬解卡  → AV1(3) > VP9(2) > H.264(1)
+#        VP9 硬解卡  → VP9(3) > H.264(2) > AV1(0)（自动避开 >=1080p AV1 软解掉帧）
+#        老旧显卡    → H.264(3) > VP9(1) > AV1(0)
+#   3. 音频流优先级：Opus(2) > AAC/m4a(1) > 其他(0)，同编码取最高码率
+#   4. 单次 yt-dlp -J 拿到全量 formats：选流 + 限流 Range 探测合一，省去 mpv
+#      ytdl_hook 二次调用 yt-dlp 的 3~8 秒耗时；直播流 / 异常自动回退 ytdl_hook。
+
+_DEVICE_PROFILE: dict | None = None
+
+_VIRTUAL_GPU_KEYWORDS = (
+    "virtual", "remote", "basic display", "parsec", "gameviewer",
+    "zako", "spacedesk", "citrix", "vmware", "vbox", "mirror",
+)
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    return int(round(_safe_float(val, float(default))))
+
+
+def _detect_display_info() -> tuple[int, int, int]:
+    """返回主显示器真实物理分辨率与刷新率 (width, height, refresh_hz)，不受 Windows DPI 缩放影响。
+    优先取主屏（避免挂了一台闲置 4K 电视却在 1080p 主屏看时误拉 4K）；失败时再枚举其他屏。
+    """
+    if sys.platform != "win32":
+        return (1920, 1080, 60)
+    try:
+        import ctypes
+
+        class _DEVMODEW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", ctypes.c_wchar * 32),
+                ("dmSpecVersion", ctypes.c_uint16),
+                ("dmDriverVersion", ctypes.c_uint16),
+                ("dmSize", ctypes.c_uint16),
+                ("dmDriverExtra", ctypes.c_uint16),
+                ("dmFields", ctypes.c_uint32),
+                ("dmPositionX", ctypes.c_int32),
+                ("dmPositionY", ctypes.c_int32),
+                ("dmDisplayOrientation", ctypes.c_uint32),
+                ("dmDisplayFixedOutput", ctypes.c_uint32),
+                ("dmColor", ctypes.c_int16),
+                ("dmDuplex", ctypes.c_int16),
+                ("dmYResolution", ctypes.c_int16),
+                ("dmTTOption", ctypes.c_int16),
+                ("dmCollate", ctypes.c_int16),
+                ("dmFormName", ctypes.c_wchar * 32),
+                ("dmLogPixels", ctypes.c_uint16),
+                ("dmBitsPerPel", ctypes.c_uint32),
+                ("dmPelsWidth", ctypes.c_uint32),
+                ("dmPelsHeight", ctypes.c_uint32),
+                ("dmDisplayFlags", ctypes.c_uint32),
+                ("dmDisplayFrequency", ctypes.c_uint32),
+            ]
+
+        class _DISPLAY_DEVICEW(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("DeviceName", ctypes.c_wchar * 32),
+                ("DeviceString", ctypes.c_wchar * 128),
+                ("StateFlags", ctypes.c_uint32),
+                ("DeviceID", ctypes.c_wchar * 128),
+                ("DeviceKey", ctypes.c_wchar * 128),
+            ]
+
+        u32 = ctypes.windll.user32
+        # 1) 优先取主显示器（EnumDisplaySettingsW(None, -1) 即主屏真实物理模式）
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(_DEVMODEW)
+        if u32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm)):
+            w, h = int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+            hz = int(dm.dmDisplayFrequency) or 60
+            if w > 0 and h > 0:
+                return (w, h, hz)
+
+        # 2) 回退：枚举所有已挂载显示器
+        best: tuple[int, int, int] | None = None
+        i = 0
+        while i < 16:
+            dd = _DISPLAY_DEVICEW()
+            dd.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
+            if not u32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+                break
+            i += 1
+            if not (dd.StateFlags & 1):  # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+                continue
+            dm2 = _DEVMODEW()
+            dm2.dmSize = ctypes.sizeof(_DEVMODEW)
+            if u32.EnumDisplaySettingsW(dd.DeviceName, -1, ctypes.byref(dm2)):
+                w, h = int(dm2.dmPelsWidth), int(dm2.dmPelsHeight)
+                hz = int(dm2.dmDisplayFrequency) or 60
+                if w > 0 and h > 0:
+                    if best is None or min(w, h) > min(best[0], best[1]):
+                        best = (w, h, hz)
+        if best:
+            return best
+    except Exception:
+        pass
+    return (1920, 1080, 60)
+
+
+def _detect_display_resolution() -> tuple[int, int]:
+    w, h, _ = _detect_display_info()
+    return (w, h)
+
+
+def _detect_gpu_names() -> list[str]:
+    """从 Windows 注册表显示适配器类读取真实显卡名称（毫秒级，不依赖 wmic）。"""
+    if sys.platform != "win32":
+        return []
+    raw: list[str] = []
+    try:
+        import winreg
+        cls_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_path) as k:
+            for i in range(32):
+                try:
+                    sub = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(k, sub) as sk:
+                        desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                        if desc and desc not in raw:
+                            raw.append(str(desc))
+                except OSError:
+                    continue
+    except Exception:
+        return []
+    # 只保留物理显卡；若全是虚拟适配器则返回空列表（走统一保守默认 VP9，不误判为老卡）
+    return [
+        g for g in raw
+        if not any(kw in g.lower() for kw in _VIRTUAL_GPU_KEYWORDS)
+    ]
+
+
+def _classify_gpu_hwdec(gpu_names: list[str]) -> tuple[bool, bool]:
+    """根据显卡名称列表判断 (av1_hwdec, vp9_hwdec)。双显卡取并集能力。"""
+    if not gpu_names:
+        return (False, True)  # 无法识别时保守回退：VP9 优先，避免盲目软解高分 AV1
+
+    av1 = False
+    vp9 = False
+    for name in gpu_names:
+        low = name.lower()
+        # ── NVIDIA ──
+        if "nvidia" in low or "geforce" in low or "quadro" in low or "rtx" in low:
+            # Quadro RTX 3000/4000/5000/6000/8000 为 Turing 架构，无 AV1 硬解，必须先排除
+            if "quadro rtx" in low:
+                vp9 = True
+            # RTX 30/40/50 系、RTX A 系、RTX Ada、RTX PRO Blackwell、L4/L40/H100/B100/B200 支持 AV1 硬解
+            elif (re.search(r"\brtx\s*[345]\d{3}\b", low)
+                  or re.search(r"\brtx\s*a\d{3,4}\b", low)
+                  or ("rtx" in low and ("ada" in low or "blackwell" in low))
+                  or re.search(r"\brtx\s*pro\s*\d{3,4}\b", low)
+                  or re.search(r"\b(l4|l40|h100|h200|b100|b200)\b", low)):
+                av1 = True
+                vp9 = True
+            elif (re.search(r"\b(rtx\s*2\d{3}|gtx\s*(950|960|10\d{2}|16\d{2})|mx\s*[1-5]\d{2})\b", low)
+                  or re.search(r"\bquadro\s*[pt]\d+", low)
+                  or re.search(r"\bnvidia\s+t(400|600|1000|2000)\b", low)):
+                vp9 = True
+
+        # ── AMD ──
+        if "amd" in low or "radeon" in low:
+            # RX 6600+ / 7000 / 8000 / 9000（含 M/S 移动端后缀）、RDNA2/3/3.5 核显（610M/660M/680M/740M/760M/780M/840M/860M/880M/890M）、PRO W6/W7
+            # 排除 Navi 24（RX 6400 / 6500 / 6500M / 6300M 无 AV1 解码器）
+            is_navi24 = bool(re.search(r"\brx\s*6[345]00[a-z]?\b", low))
+            if (not is_navi24 and (
+                    re.search(r"\brx\s*[6789]\d{3}[a-z]?\b", low)
+                    or re.search(r"\b(610m|660m|680m|740m|760m|780m|840m|860m|880m|890m)\b", low)
+                    or re.search(r"\bpro\s*w[67]\d{3}\b", low))):
+                av1 = True
+                vp9 = True
+            elif (re.search(r"\brx\s*(4\d{2}|5\d{2}|5\d{3}[a-z]?|6[345]00[a-z]?)\b", low)
+                  or "vega" in low
+                  or "radeon(tm) graphics" in low):
+                vp9 = True
+
+        # ── Intel ──
+        if "intel" in low:
+            # Arc 独显/核显、11 代+ Iris Xe、UHD 710/730/750/770、Core Ultra "Intel(R) Graphics"
+            if ("arc" in low
+                    or "iris(r) xe" in low
+                    or "iris xe" in low
+                    or re.search(r"uhd\s*graphics\s*7[1357]0\b", low)
+                    or re.search(r"intel\(r\)\s*graphics\b", low)):
+                av1 = True
+                vp9 = True
+            elif (re.search(r"\b(hd\s*graphics\s*[56]\d{2}|uhd\s*graphics)\b", low)
+                  or "iris" in low):
+                vp9 = True
+
+    return (av1, vp9 or av1)
+
+
+def detect_device_profile(force_refresh: bool = False) -> dict:
+    """探测本机主屏物理分辨率/刷新率与显卡硬解能力，生成 YouTube 选流配比画像（进程内缓存）。"""
+    global _DEVICE_PROFILE
+    if _DEVICE_PROFILE is not None and not force_refresh:
+        return _DEVICE_PROFILE
+
+    w, h, hz = _detect_display_info()
+    short_side = min(w, h)
+    # 短边 >= 1700（涵盖 2880x1800 2.8K / 3200x1800 / 3840x2160 4K）给 2160p 超采
+    if short_side >= 1700:
+        max_height, res_tier = 2160, ("4K" if short_side >= 2000 else "2.8K+")
+    elif short_side >= 1350:
+        max_height, res_tier = 1440, "2K"
+    else:
+        max_height, res_tier = 1080, "1080p"
+
+    gpus = _detect_gpu_names()
+    av1_hwdec, vp9_hwdec = _classify_gpu_hwdec(gpus)
+    if av1_hwdec:
+        codec_weights = {"av1": 3, "vp9": 2, "avc": 1}
+        codec_tier = "AV1 硬解优先"
+    elif vp9_hwdec:
+        codec_weights = {"vp9": 3, "avc": 2, "av1": 0}
+        codec_tier = "VP9 硬解优先(避开高分AV1软解)"
+    else:
+        codec_weights = {"avc": 3, "vp9": 1, "av1": 0}
+        codec_tier = "H.264 兼容优先"
+
+    profile = {
+        "width": w,
+        "height": h,
+        "refresh_hz": hz,
+        "max_height": max_height,
+        "tier": res_tier,
+        "gpus": gpus,
+        "av1_hwdec": av1_hwdec,
+        "vp9_hwdec": vp9_hwdec,
+        "codec_weights": codec_weights,
+        "codec_tier": codec_tier,
+        "summary": f"{w}x{h}@{hz}Hz({res_tier}) → 上限 {max_height}p | {codec_tier}",
+    }
+    _DEVICE_PROFILE = profile
+    return profile
+
+
+def _yt_codec_family(vcodec: str | None) -> str:
+    vc = (vcodec or "").lower()
+    if vc.startswith("av01") or vc == "av1":
+        return "av1"
+    if vc.startswith("vp09") or vc.startswith("vp9"):
+        return "vp9"
+    if vc.startswith("avc1") or "h264" in vc or "264" in vc:
+        return "avc"
+    return "other"
+
+
+def _yt_audio_weight(acodec: str | None) -> int:
+    ac = (acodec or "").lower()
+    if "opus" in ac:
+        return 2
+    if "mp4a" in ac or "aac" in ac:
+        return 1
+    return 0
+
+
+def _is_direct_http(fmt: dict) -> bool:
+    proto = (fmt.get("protocol") or "").lower()
+    if proto:
+        return proto in ("https", "http")
+    url = (fmt.get("url") or "").lower()
+    return url.startswith(("https://", "http://")) and ".m3u8" not in url
+
+
+def _fmt_short_side(fmt: dict) -> int:
+    """按视频短边评估清晰度档位（1080x1920 竖屏短边=1080，与 1920x1080 横屏同等对待）。"""
+    w = _safe_int(fmt.get("width"), 0)
+    h = _safe_int(fmt.get("height"), 0)
+    if w > 0 and h > 0:
+        return min(w, h)
+    return max(w, h)
+
+
+def _is_hdr_fmt(fmt: dict) -> bool:
+    dr = str(fmt.get("dynamic_range") or "").strip().upper()
+    if dr and dr != "SDR":
+        return True
+    vc = str(fmt.get("vcodec") or "").lower()
+    return vc.startswith("vp9.2")
+
+
+def _is_drc_audio(fmt: dict) -> bool:
+    fid = str(fmt.get("format_id") or "").lower()
+    note = str(fmt.get("format_note") or "").lower()
+    return "-drc" in fid or "drc" in note
+
+
+def _audio_lang_priority(fmt: dict, video_lang: str) -> int:
+    """多语言配音视频选轨优先级：3=原声/默认轨，2=匹配视频主语言，1=无多语言标记，0=其他配音轨。"""
+    note = str(fmt.get("format_note") or "").lower()
+    if "original" in note or "(default)" in note:
+        return 3
+    if str(fmt.get("audio_track_type") or "").lower() == "original":
+        return 3
+    flang = str(fmt.get("language") or "").strip().lower()
+    if video_lang and flang:
+        vbase = video_lang.split("-")[0]
+        fbase = flang.split("-")[0]
+        if flang == video_lang or fbase == vbase:
+            return 2
+    if not flang:
+        return 1
+    return 0
+
+
+def _pick_yt_subtitles(info: dict) -> list[str]:
+    """从 subtitles / automatic_captions 提取首选中文+英文字幕直链（最多 2 条，vtt/srt 优先）。"""
+    subs_map = info.get("subtitles") or {}
+    auto_map = info.get("automatic_captions") or {}
+
+    def _find_url(pool: dict, lang_prefs: tuple[str, ...]) -> str | None:
+        if not isinstance(pool, dict):
+            return None
+        for lang in lang_prefs:
+            tracks = pool.get(lang)
+            if not isinstance(tracks, list):
+                continue
+            for ext_pref in ("vtt", "srt"):
+                for t in tracks:
+                    if isinstance(t, dict) and t.get("url") and str(t.get("ext") or "").lower() == ext_pref:
+                        return str(t["url"])
+        return None
+
+    picked: list[str] = []
+    zh_prefs = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW")
+    en_prefs = ("en", "en-US", "en-GB", "en-orig")
+    for prefs in (zh_prefs, en_prefs):
+        u = _find_url(subs_map, prefs) or _find_url(auto_map, prefs)
+        if u and u not in picked:
+            picked.append(u)
+    return picked
+
+
+def build_ytdl_format(profile: dict | None = None) -> str:
+    """按设备画像生成动态 --ytdl-format 表达式（用于直播或 ytdl_hook 回退兜底，兼顾竖屏）。"""
+    p = profile or detect_device_profile()
+    mh = p["max_height"]
+    if p["av1_hwdec"]:
+        return (
+            f"bestvideo[height<={mh}][vcodec^=av01]+bestaudio[acodec^=opus]/"
+            f"bestvideo[width<={mh}][vcodec^=av01]+bestaudio[acodec^=opus]/"
+            f"bestvideo[height<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo[width<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo[height<={mh}]+bestaudio/bestvideo[width<={mh}]+bestaudio/best"
+        )
+    if p["vp9_hwdec"]:
+        return (
+            f"bestvideo[height<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo[width<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo[height<={mh}][vcodec^=avc1]+bestaudio/"
+            f"bestvideo[height<={mh}][vcodec!^=av01]+bestaudio/"
+            f"bestvideo[width<={mh}][vcodec!^=av01]+bestaudio/best"
+        )
+    return (
+        f"bestvideo[height<={mh}][vcodec^=avc1]+bestaudio/"
+        f"bestvideo[width<={mh}][vcodec^=avc1]+bestaudio/"
+        f"bestvideo[height<={mh}][vcodec!^=av01]+bestaudio/best"
+    )
+
+
+def pick_yt_streams(info: dict, profile: dict | None = None) -> dict:
+    """对齐 B 站 pick_dolby_streams()：根据设备画像对 YouTube 全量 formats 主动选流配比。
+
+    返回 dict：
+      - 直播流或无可用直链：{"fallback_ytdl": True, "reason": ..., "title": ...}
+      - 正常点播：{"fallback_ytdl": False, "title": ..., "video_url": ..., "audio_url": ...,
+                   "vdesc": ..., "adesc": ..., "http_headers": ..., "video_fmt": ..., "sub_urls": [...]}
+    """
+    p = profile or detect_device_profile()
+    title = str(info.get("title") or "")
+
+    if info.get("is_live") or info.get("live_status") == "is_live":
+        return {"fallback_ytdl": True, "reason": "直播流走 ytdl_hook", "title": title}
+
+    raw_fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+    valid = [
+        f for f in raw_fmts
+        if f.get("url")
+        and str(f.get("ext") or "").lower() != "mhtml"
+        and "mhtml" not in str(f.get("protocol") or "").lower()
+    ]
+    vids = [f for f in valid if f.get("vcodec") not in (None, "none")]
+    if not vids:
+        return {"fallback_ytdl": True, "reason": "未解析到可用视频流", "title": title}
+
+    # 先识别可用独立音轨，避免在无独立音轨时盲选无声纯视频流
+    auds = [
+        f for f in valid
+        if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")
+    ]
+    if not auds:
+        muxed_vids = [f for f in vids if f.get("acodec") not in (None, "none")]
+        if muxed_vids:
+            vids = muxed_vids
+
+    max_h = _safe_int(p.get("max_height"), 1080)
+    refresh_hz = _safe_int(p.get("refresh_hz"), 60)
+    codec_weights = p.get("codec_weights") or {"vp9": 3, "avc": 2, "av1": 0}
+
+    # 1) 分辨率上限筛选：按短边 min(w, h) 比对，兼顾 1080x1920 竖屏视频
+    within = [f for f in vids if _fmt_short_side(f) <= max_h]
+    if within:
+        candidates = within
+    else:
+        min_s = min(_fmt_short_side(f) for f in vids)
+        candidates = [f for f in vids if _fmt_short_side(f) == min_s]
+
+    # 2) 硬解兼容保护：不支持 AV1 硬解的设备自动避开 >=1080p AV1（防软解掉帧）
+    if not p.get("av1_hwdec"):
+        safe = [
+            f for f in candidates
+            if not (_yt_codec_family(f.get("vcodec")) == "av1" and _fmt_short_side(f) >= 1080)
+        ]
+        if safe:
+            candidates = safe
+
+    # 3) 联合降序：短边分辨率 → HDR → 高帧率档(显示器>35Hz时) → 直链协议 → 等效码率/编码决胜
+    #    说明：在同分辨率/HDR/帧率下按等效码率（考虑 AV1 1.35x / VP9 1.15x 压缩效率）与设备编码权重综合决策，
+    #    既不会让极低码率 AV1 赢过高码率 60fps/VP9，又能让同档合理码率下优先命中设备硬解最优编码。
+    _eff_mult = {"av1": 1.35, "vp9": 1.15, "avc": 1.0, "other": 0.9}
+
+    def _video_sort_key(f: dict):
+        fam = _yt_codec_family(f.get("vcodec"))
+        br = _safe_float(f.get("vbr") or f.get("tbr"), 0.0)
+        fps = _safe_float(f.get("fps"), 0.0)
+        eff_br = br * _eff_mult.get(fam, 1.0)
+        # 码率相近（如都在合理档位内）时让编码权重发挥作用；差距悬殊（>2x）时码率胜出
+        # 用粗分桶（每 500kbps 一档，或当支持编码权重更高且等效码率不低于 75%）平衡画质与硬解
+        cw = codec_weights.get(fam, 0)
+        return (
+            _fmt_short_side(f),
+            1 if _is_hdr_fmt(f) else 0,
+            (1 if fps >= 50 else 0) if refresh_hz > 35 else 0,
+            1 if _is_direct_http(f) else 0,
+            round(eff_br, 1) if cw > 0 else round(br * 0.5, 1),
+            cw,
+            br,
+        )
+
+    best_v = sorted(candidates, key=_video_sort_key, reverse=True)[0]
+
+    fam = _yt_codec_family(best_v.get("vcodec"))
+    fam_label = {"av1": "AV1", "vp9": "VP9", "avc": "H.264"}.get(fam, str(best_v.get("vcodec") or "?"))
+    vh = _fmt_short_side(best_v)
+    vw_raw, vh_raw = _safe_int(best_v.get("width"), 0), _safe_int(best_v.get("height"), 0)
+    is_portrait = (vw_raw > 0 and vh_raw > vw_raw)
+    vfps = _safe_int(best_v.get("fps"), 0)
+    vbr = _safe_int(best_v.get("vbr") or best_v.get("tbr"), 0)
+    hdr_str = " HDR" if _is_hdr_fmt(best_v) else ""
+    fps_str = f"{vfps}fps" if vfps > 30 else ""
+    br_str = f" {vbr}kbps" if vbr > 0 else ""
+    res_str = f"{vw_raw}x{vh_raw}" if is_portrait else f"{vh}p"
+    vdesc = f"{fam_label} {res_str}{fps_str}{hdr_str}{br_str} (itag={best_v.get('format_id', '?')})"
+
+    # 4) 音频流配比：非 DRC 优先 → 原声/主语言优先 → 直链协议 → 等效音质(Opus 1.25x / AAC 1.0x，保留 float)
+    best_a = None
+    if auds:
+        non_drc = [f for f in auds if not _is_drc_audio(f)]
+        audio_pool = non_drc or auds
+        video_lang = str(info.get("language") or "").strip().lower()
+
+        def _audio_sort_key(f: dict):
+            aw = _yt_audio_weight(f.get("acodec"))
+            abr = _safe_float(f.get("abr") or f.get("tbr"), 0.0)
+            eff_abr = abr * (1.25 if aw == 2 else (1.0 if aw == 1 else 0.8))
+            return (
+                _audio_lang_priority(f, video_lang),
+                _safe_float(f.get("language_preference"), 0.0),
+                1 if _is_direct_http(f) else 0,
+                eff_abr,
+                aw,
+                abr,
+            )
+
+        best_a = sorted(audio_pool, key=_audio_sort_key, reverse=True)[0]
+        ac_low = str(best_a.get("acodec") or "").lower()
+        ac_label = "Opus" if "opus" in ac_low else ("AAC" if ("mp4a" in ac_low or "aac" in ac_low) else ac_low)
+        abr = _safe_int(best_a.get("abr") or best_a.get("tbr"), 0)
+        alang = str(best_a.get("language") or "").strip()
+        lang_str = f" [{alang}]" if alang else ""
+        adesc = (f"{ac_label} {abr}kbps{lang_str}" if abr > 0 else f"{ac_label}{lang_str}")
+    elif best_v.get("acodec") not in (None, "none"):
+        adesc = f"内置音轨({best_v.get('acodec')})"
+    else:
+        adesc = "无独立音轨"
+
+    headers = dict(info.get("http_headers") or {})
+    headers.update(best_v.get("http_headers") or {})
+    sub_urls = _pick_yt_subtitles(info)
+
+    return {
+        "fallback_ytdl": False,
+        "title": title,
+        "video_url": best_v["url"],
+        "audio_url": best_a["url"] if best_a else None,
+        "vdesc": vdesc,
+        "adesc": adesc,
+        "http_headers": headers,
+        "video_fmt": best_v,
+        "sub_urls": sub_urls,
+    }
+
+
+def _run_ytdlp_json(ytdlp_exe: str, page_url: str, ytdlp_proxy: str = "",
+                    extra_args: list[str] | None = None, timeout: int = 60) -> tuple[dict | None, str, bool]:
+    """单次调用 yt-dlp -J 获取完整视频元信息与 formats 列表，返回 (info, err_msg, is_bot_check)。"""
+    cmd = [ytdlp_exe, "--no-warnings", "-J", "--no-playlist", "--socket-timeout", "8"]
+    if ytdlp_proxy:
+        cmd.append(f"--proxy={ytdlp_proxy}")
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd += ["--", page_url]
+    try:
+        out = _run_silent(
+            cmd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except Exception as e:
+        return None, str(e), False
+    stderr_full = out.stderr or ""
+    is_bot = ("Sign in to confirm" in stderr_full or "not a bot" in stderr_full)
+    if out.returncode != 0 or not out.stdout.strip():
+        err_lines = [ln.strip() for ln in stderr_full.splitlines() if ln.strip()]
+        return None, (err_lines[-1][:200] if err_lines else f"exit={out.returncode}"), is_bot
+    try:
+        return json.loads(out.stdout), "", False
+    except Exception as e:
+        return None, f"JSON 解析失败: {e}", False
+
+
+def resolve_yt_play(page_url: str, log=None) -> dict:
+    """YouTube 统一解析入口：设备适配 + 主动选流配比 + 单次解析复用限流探测。
+
+    返回 dict：
+      - "ok": False → 缺少 yt-dlp.exe 等不可恢复错误（已打印提示）
+      - "ok": True, "direct": True → 选出直链 (video_url/audio_url/sub_urls/title/vdesc/adesc/http_headers/mpv_proxy)
+      - "ok": True, "direct": False → 回退 ytdl_hook（透传已解析代理与 skip_throttle_probe，避免重复跑 yt-dlp）
+    """
+    global _YT_THROTTLED
+
+    def _emit(msg):
+        if log:
+            try:
+                log(msg)
+            except Exception:
+                pass
+        print(msg, flush=True)
+
+    ytdlp_exe = str(_exe_dir / "mpv-portable" / "yt-dlp.exe")
+    if not os.path.isfile(ytdlp_exe):
+        _emit(f"    [!] 未找到 yt-dlp.exe: {ytdlp_exe}")
+        _emit("        请从 https://github.com/yt-dlp/yt-dlp/releases 下载 yt-dlp.exe")
+        _emit("        放到 mpv-portable/ 目录下与 BiliYTPlayer.exe 同级")
+        return {"ok": False}
+
+    profile = detect_device_profile()
+    ytdl_fmt = build_ytdl_format(profile)
+    _emit(f"    [*] 设备适配: {profile['summary']}")
+
+    mpv_proxy, ytdlp_proxy = _resolve_proxy_url(_emit)
+    if mpv_proxy:
+        _emit(f"    [→] mpv 代理: {mpv_proxy}")
+    if ytdlp_proxy and ytdlp_proxy != mpv_proxy:
+        _emit(f"    [→] yt-dlp 代理: {ytdlp_proxy}")
+
+    def _fallback(title: str = "", throttled: bool = False) -> dict:
+        return {
+            "ok": True,
+            "direct": False,
+            "title": title,
+            "ytdl_format": ytdl_fmt,
+            "mpv_proxy": mpv_proxy,
+            "ytdlp_proxy": ytdlp_proxy,
+            "skip_throttle_probe": True,
+            "force_android": throttled,
+        }
+
+    proxy_key = (ytdlp_proxy or "", mpv_proxy or "")
+    cached_throttled: bool | None = None
+    if _YT_THROTTLED is not None:
+        val, ts, k = _YT_THROTTLED
+        if k == proxy_key and time.time() - ts < _YT_THROTTLE_TTL:
+            cached_throttled = val
+
+    extra = ["--extractor-args", "youtube:player_client=android"] if cached_throttled else None
+    if cached_throttled:
+        _emit("    [*] 当前代理处于限流缓存期，使用 android client 解析…")
+    else:
+        _emit("    [*] 正在解析 YouTube 流信息并按设备配比…")
+
+    info, err_msg, is_bot = _run_ytdlp_json(ytdlp_exe, page_url, ytdlp_proxy or "", extra_args=extra)
+    if not info:
+        if is_bot:
+            _emit("    [!] 当前代理节点触发 YouTube 人机验证（建议更换干净代理节点），回退 ytdl_hook")
+        elif err_msg:
+            _emit(f"    [!] yt-dlp 预解析失败 ({err_msg})，回退 ytdl_hook")
+        else:
+            _emit("    [!] yt-dlp 预解析失败，回退 ytdl_hook 播放")
+        return _fallback(throttled=bool(cached_throttled))
+
+    try:
+        picked = pick_yt_streams(info, profile)
+    except Exception as e:
+        _emit(f"    [!] 选流异常 ({e})，回退 ytdl_hook")
+        return _fallback(title=str(info.get("title") or ""), throttled=bool(cached_throttled))
+
+    if picked.get("fallback_ytdl"):
+        _emit(f"    [*] {picked.get('reason', '回退 ytdl_hook')}")
+        return _fallback(title=picked.get("title") or "", throttled=bool(cached_throttled))
+
+    # 限流探测（复用刚选出来的 video_fmt，不再额外跑一次 yt-dlp！）
+    if cached_throttled is None:
+        vfmt = picked["video_fmt"]
+        size = _safe_int(vfmt.get("filesize") or vfmt.get("filesize_approx"), 0)
+        # 小文件（<4MB 或无 filesize）无法代表大文件限流，跳过探测但不缓存"不限流"
+        if vfmt.get("url") and size >= 4 * 1024 * 1024:
+            mid = size // 2
+            status = _probe_url_range(
+                vfmt["url"], mid, mid + 1024 * 1024 - 1,
+                mpv_proxy or "", picked.get("http_headers"),
+            )
+            if status != 0:
+                # 只有明确的 403 才是 CDN 限流锁片（416 可能是 filesize_approx 估高，不应误判）
+                if status == 403:
+                    _YT_THROTTLED = (True, time.time(), proxy_key)
+                    _emit("    [!] 检测到 YouTube CDN 限流(403)，切换 android client 重新配比…")
+                    info2, _, _ = _run_ytdlp_json(
+                        ytdlp_exe, page_url, ytdlp_proxy or "",
+                        extra_args=["--extractor-args", "youtube:player_client=android"],
+                    )
+                    if not info2:
+                        _emit("    [!] android client 预解析失败，回退 ytdl_hook(android)")
+                        return _fallback(title=picked.get("title") or "", throttled=True)
+                    try:
+                        picked2 = pick_yt_streams(info2, profile)
+                    except Exception:
+                        return _fallback(title=picked.get("title") or "", throttled=True)
+                    if not picked2.get("fallback_ytdl"):
+                        picked = picked2
+                    else:
+                        return _fallback(title=picked2.get("title") or picked.get("title") or "", throttled=True)
+                elif 200 <= status < 300:
+                    _YT_THROTTLED = (False, time.time(), proxy_key)
+
+    sub_cnt = len(picked.get("sub_urls") or [])
+    sub_hint = f" | 字幕×{sub_cnt}" if sub_cnt else ""
+    _emit(f"    [+] 选流配比: {picked['vdesc']} | {picked['adesc']}{sub_hint}")
+    return {
+        "ok": True,
+        "direct": True,
+        "title": picked["title"],
+        "video_url": picked["video_url"],
+        "audio_url": picked["audio_url"],
+        "vdesc": picked["vdesc"],
+        "adesc": picked["adesc"],
+        "http_headers": picked["http_headers"],
+        "sub_urls": picked.get("sub_urls") or [],
+        "mpv_proxy": mpv_proxy,
+        "ytdl_format": ytdl_fmt,
+    }
+
+
 def _yt_is_throttled(ytdlp_exe: str, page_url: str, ytdlp_proxy: str,
                      probe_proxy: str = "", log=None) -> bool:
     """解析一次视频，抽中段范围探测 CDN 是否限流。异常/探测失败一律按不限流处理。
@@ -1529,7 +2211,7 @@ def _yt_is_throttled(ytdlp_exe: str, page_url: str, ytdlp_proxy: str,
 
     try:
         cmd = [ytdlp_exe, "--no-warnings", "-J", "--no-playlist",
-               "--format", "bestvideo[height<=2160]+bestaudio/best"]
+               "--format", build_ytdl_format()]
         if ytdlp_proxy:
             cmd.append(f"--proxy={ytdlp_proxy}")
         cmd += ["--", page_url]
@@ -1610,8 +2292,13 @@ def _drain_mpv_output(proc, tail, start_ts: float, emit,
             emit(f"        {summary[:400]}")
 
 
-def launch_player(player_path, video_url, title, audio_url=None, sessdata=None, log=None):
-    """唤起 mpv 播放。B 站（有 sessdata）走 CDN 直链 + 鉴权头；YouTube（无 sessdata）走 ytdl_hook + 代理。
+def launch_player(player_path, video_url, title, audio_url=None, sessdata=None, log=None,
+                  http_headers=None, http_proxy=None, direct=False, ytdl_format=None,
+                  sub_urls=None, ytdlp_proxy=None, skip_throttle_probe=False, force_android=False):
+    """唤起 mpv 播放。
+    - B 站（有 sessdata）：走 CDN 直链 + 鉴权头 + DASH 音视频分离。
+    - YouTube 直链（direct=True）：走 Python 侧设备适配选流后的 CDN 直链 + 代理（免二次 yt-dlp）。
+    - 回退（其他）：走 ytdl_hook + 动态设备配比 --ytdl-format + 代理。
 
     log: 可选回调函数，用于把状态/错误信息传给 GUI（避免 print 在 --windowed 模式下被吞）。
     """
@@ -1664,7 +2351,33 @@ def launch_player(player_path, video_url, title, audio_url=None, sessdata=None, 
                 f"--audio-file={audio_url}",
             ]
 
-    # ── YouTube：ytdl_hook 解析 + 走系统代理 ──────────────────────────────
+    # ── YouTube 直链模式：Python 侧已完成设备适配与选流配比 ─────────────────
+    elif direct:
+        if http_proxy:
+            cmd += [f"--http-proxy={http_proxy}"]
+        if http_headers:
+            ua_val = None
+            extra_hdrs = []
+            for k, v in http_headers.items():
+                if not k or v is None:
+                    continue
+                kl = str(k).strip().lower()
+                sv = str(v).replace("\r", "").replace("\n", "")
+                if kl == "user-agent":
+                    ua_val = sv
+                elif kl not in ("host", "range", "content-length", "accept-encoding") and "," not in sv:
+                    extra_hdrs.append(f"{k}: {sv}")
+            if ua_val:
+                cmd.append(f"--user-agent={ua_val}")
+            if extra_hdrs:
+                cmd.append("--http-header-fields=" + ",".join(extra_hdrs))
+        if audio_url:
+            cmd.append(f"--audio-file={audio_url}")
+        for su in (sub_urls or []):
+            if su:
+                cmd.append(f"--sub-file={su}")
+
+    # ── YouTube 回退：ytdl_hook 解析 + 动态设备配比 + 走系统代理 ────────────
     else:
         ytdlp_exe = str(_exe_dir / "mpv-portable" / "yt-dlp.exe")
         if not os.path.isfile(ytdlp_exe):
@@ -1672,25 +2385,34 @@ def launch_player(player_path, video_url, title, audio_url=None, sessdata=None, 
             _emit(f"        请从 https://github.com/yt-dlp/yt-dlp/releases 下载 yt-dlp.exe")
             _emit(f"        放到 mpv-portable/ 目录下与 BiliYTPlayer.exe 同级")
             return
-        # 解析代理: 返回 (mpv_proxy, ytdlp_proxy), 处理 socks5/PAC 等边缘情况
-        mpv_proxy, ytdlp_proxy = _resolve_proxy_url(_emit)
+        # 若上层 resolve_yt_play 已解析过代理，直接复用，不再重复探测
+        if skip_throttle_probe:
+            mpv_p, ytdlp_p = http_proxy, ytdlp_proxy
+        else:
+            mpv_p, ytdlp_p = _resolve_proxy_url(_emit)
+            if mpv_p:
+                _emit(f"    [→] mpv 代理: {mpv_p}")
+            if ytdlp_p and ytdlp_p != mpv_p:
+                _emit(f"    [→] yt-dlp 代理: {ytdlp_p}")
         ytdl_opts = "socket-timeout=8"
-        if ytdlp_proxy:
-            ytdl_opts += f",proxy={ytdlp_proxy}"
-        if mpv_proxy:
-            cmd += [f"--http-proxy={mpv_proxy}"]
-            _emit(f"    [→] mpv 代理: {mpv_proxy}")
-        if ytdlp_proxy and ytdlp_proxy != mpv_proxy:
-            _emit(f"    [→] yt-dlp 代理: {ytdlp_proxy}")
-        # 限流会话探测：默认 client 的地址被 CDN 锁前 2.5MB 时换 android client
+        if ytdlp_p:
+            ytdl_opts += f",proxy={ytdlp_p}"
+        if mpv_p:
+            cmd += [f"--http-proxy={mpv_p}"]
+        # 限流会话探测：若上层已判定/已跳过则不再重复跑 yt-dlp -J
         is_yt = ("youtube.com" in video_url or "youtu.be" in video_url)
-        if is_yt and _yt_is_throttled(ytdlp_exe, video_url, ytdlp_proxy or "",
-                                      mpv_proxy or "", _emit):
-            ytdl_opts += ",extractor-args=youtube:player_client=android"
+        use_android = bool(force_android)
+        if not skip_throttle_probe and is_yt and _yt_is_throttled(
+            ytdlp_exe, video_url, ytdlp_p or "", mpv_p or "", _emit
+        ):
+            use_android = True
             _emit("    [!] 检测到 YouTube 限流，切换 android client（最高 360p）")
+        if use_android:
+            ytdl_opts += ",extractor-args=youtube:player_client=android"
+        fmt_expr = ytdl_format or build_ytdl_format()
         cmd += [
             f"--script-opts=ytdl_hook-ytdl_path={ytdlp_exe}",
-            "--ytdl-format=bestvideo[height<=2160]+bestaudio/best",
+            f"--ytdl-format={fmt_expr}",
             f"--ytdl-raw-options={ytdl_opts}",
         ]
 
