@@ -1730,7 +1730,7 @@ def detect_device_profile(force_refresh: bool = False) -> dict:
     av1_hwdec, vp9_hwdec = _classify_gpu_hwdec(gpus)
     if av1_hwdec:
         codec_weights = {"av1": 3, "vp9": 2, "avc": 1}
-        codec_tier = "AV1 硬解优先"
+        codec_tier = "全编码硬解(AV1/VP9/H.264 画质优先)"
     elif vp9_hwdec:
         codec_weights = {"vp9": 3, "avc": 2, "av1": 0}
         codec_tier = "VP9 硬解优先(避开高分AV1软解)"
@@ -1853,29 +1853,27 @@ def _pick_yt_subtitles(info: dict) -> list[str]:
 
 
 def build_ytdl_format(profile: dict | None = None) -> str:
-    """按设备画像生成动态 --ytdl-format 表达式（用于直播或 ytdl_hook 回退兜底，兼顾竖屏）。"""
+    """按设备画像生成动态 --ytdl-format 表达式（用于直播或 ytdl_hook 回退兜底，长边包围盒兼顾横/竖屏）。"""
     p = profile or detect_device_profile()
     mh = p["max_height"]
+    max_long = int(round(mh * 16 / 9))
+    box = f"[width<={max_long}][height<={max_long}]"
     if p["av1_hwdec"]:
         return (
-            f"bestvideo[height<={mh}][vcodec^=av01]+bestaudio[acodec^=opus]/"
-            f"bestvideo[width<={mh}][vcodec^=av01]+bestaudio[acodec^=opus]/"
-            f"bestvideo[height<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
-            f"bestvideo[width<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
-            f"bestvideo[height<={mh}]+bestaudio/bestvideo[width<={mh}]+bestaudio/best"
+            f"bestvideo{box}[vcodec^=av01]+bestaudio[acodec^=opus]/"
+            f"bestvideo{box}[vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo{box}+bestaudio/best"
         )
     if p["vp9_hwdec"]:
         return (
-            f"bestvideo[height<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
-            f"bestvideo[width<={mh}][vcodec^=vp9]+bestaudio[acodec^=opus]/"
-            f"bestvideo[height<={mh}][vcodec^=avc1]+bestaudio/"
-            f"bestvideo[height<={mh}][vcodec!^=av01]+bestaudio/"
-            f"bestvideo[width<={mh}][vcodec!^=av01]+bestaudio/best"
+            f"bestvideo{box}[vcodec^=vp9]+bestaudio[acodec^=opus]/"
+            f"bestvideo{box}[vcodec^=avc1]+bestaudio/"
+            f"bestvideo{box}[vcodec!^=av01]+bestaudio/best"
         )
     return (
-        f"bestvideo[height<={mh}][vcodec^=avc1]+bestaudio/"
-        f"bestvideo[width<={mh}][vcodec^=avc1]+bestaudio/"
-        f"bestvideo[height<={mh}][vcodec!^=av01]+bestaudio/best"
+        f"bestvideo{box}[vcodec^=avc1]+bestaudio/"
+        f"bestvideo{box}[vcodec!^=av01][vcodec!^=vp9][vcodec!^=vp09]+bestaudio/"
+        f"bestvideo{box}[vcodec!^=av01]+bestaudio/best"
     )
 
 
@@ -1926,7 +1924,8 @@ def pick_yt_streams(info: dict, profile: dict | None = None) -> dict:
         min_s = min(_fmt_short_side(f) for f in vids)
         candidates = [f for f in vids if _fmt_short_side(f) == min_s]
 
-    # 2) 硬解兼容保护：不支持 AV1 硬解的设备自动避开 >=1080p AV1（防软解掉帧）
+    # 2) 硬解兼容保护：不支持 AV1 硬解的设备自动避开 >=1080p AV1（防软解掉帧）；
+    #    不支持 VP9 硬解的老卡优先锁定 H.264（杜绝被 HDR 或高码率 VP9/VP9.2 截胡吃软解）
     if not p.get("av1_hwdec"):
         safe = [
             f for f in candidates
@@ -1935,9 +1934,14 @@ def pick_yt_streams(info: dict, profile: dict | None = None) -> dict:
         if safe:
             candidates = safe
 
+    if not p.get("vp9_hwdec"):
+        avc_only = [f for f in candidates if _yt_codec_family(f.get("vcodec")) == "avc"]
+        if avc_only:
+            candidates = avc_only
+
     # 3) 联合降序：短边分辨率 → HDR → 高帧率档(显示器>35Hz时) → 直链协议 → 等效码率/编码决胜
-    #    说明：在同分辨率/HDR/帧率下按等效码率（考虑 AV1 1.35x / VP9 1.15x 压缩效率）与设备编码权重综合决策，
-    #    既不会让极低码率 AV1 赢过高码率 60fps/VP9，又能让同档合理码率下优先命中设备硬解最优编码。
+    #    说明：在同分辨率/HDR/帧率下按等效码率（考虑 AV1 1.35x / VP9 1.15x 压缩效率）画质优先决策，
+    #    等效码率持平时再按设备编码权重与原始码率决胜。
     _eff_mult = {"av1": 1.35, "vp9": 1.15, "avc": 1.0, "other": 0.9}
 
     def _video_sort_key(f: dict):
@@ -1945,8 +1949,6 @@ def pick_yt_streams(info: dict, profile: dict | None = None) -> dict:
         br = _safe_float(f.get("vbr") or f.get("tbr"), 0.0)
         fps = _safe_float(f.get("fps"), 0.0)
         eff_br = br * _eff_mult.get(fam, 1.0)
-        # 码率相近（如都在合理档位内）时让编码权重发挥作用；差距悬殊（>2x）时码率胜出
-        # 用粗分桶（每 500kbps 一档，或当支持编码权重更高且等效码率不低于 75%）平衡画质与硬解
         cw = codec_weights.get(fam, 0)
         return (
             _fmt_short_side(f),
@@ -2188,7 +2190,8 @@ def _yt_is_throttled(ytdlp_exe: str, page_url: str, ytdlp_proxy: str,
     ytdlp_proxy：yt-dlp 解析用的代理；probe_proxy：探测 CDN 用的代理——
     真正拉 CDN 的是 mpv，所以调用方应传 mpv 的 HTTP 代理（socks 场景下
     HTTP CONNECT 探测 socks 端口必然失败，不能再拿 yt-dlp 的代理探测）。
-    只有明确的 4xx（如 403）才判限流；探测本身失败（状态码 0）不缓存，
+    只有明确的 403 才判限流，2xx 才缓存不限流；探测失败（状态码 0）或其他
+    4xx/5xx（如 416）及小文件（<4MB / 缺失 filesize）均不误判、不缓存，
     结果缓存 30 分钟且绑定代理组合，代理变了或过期就重新探测。
     """
     global _YT_THROTTLED
@@ -2223,15 +2226,17 @@ def _yt_is_throttled(ytdlp_exe: str, page_url: str, ytdlp_proxy: str,
         fmts = data.get("requested_formats") or [data]
         f = next((x for x in fmts if x.get("vcodec") != "none"), None) or fmts[0]
         url = f.get("url")
-        size = f.get("filesize") or f.get("filesize_approx")
-        if not url or not size or size < 4 * 1024 * 1024:
-            return _remember(False)
+        size = _safe_int(f.get("filesize") or f.get("filesize_approx"), 0)
+        if not url or size < 4 * 1024 * 1024:
+            return False  # 小文件或缺失 filesize 无法代表大文件限流，不缓存
         mid = size // 2
         status = _probe_url_range(url, mid, mid + 1024 * 1024 - 1,
                                   probe_proxy or "", f.get("http_headers"))
-        if status == 0:
-            return False  # 探测本身失败：不当作限流，也不缓存
-        return _remember(400 <= status < 500)
+        if status == 403:
+            return _remember(True)
+        if 200 <= status < 300:
+            return _remember(False)
+        return False  # 探测失败(0)或其他 4xx/5xx(如 416)：不误判、不缓存
     except Exception:
         return False
 

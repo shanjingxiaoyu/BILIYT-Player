@@ -133,7 +133,7 @@ def main():
                   "codec_weights": {"avc": 3, "vp9": 1, "av1": 0}}
     r3 = D.pick_yt_streams(info, p_1080_avc)
     check("1080p+老卡选中 1080p60 H.264（非 AV1/VP9）",
-          r3["video_url"] in ("https://cdn.example/1080_avc_60", "https://cdn.example/1080_vp9_60"),
+          r3["video_url"] == "https://cdn.example/1080_avc_60",
           r3.get("vdesc"))
 
     p_1080_vp9 = {"max_height": 1080, "refresh_hz": 60, "av1_hwdec": False, "vp9_hwdec": True,
@@ -283,9 +283,42 @@ def main():
     r_live = D.pick_yt_streams({"title": "Live", "is_live": True, "formats": info["formats"]}, p_4k_av1)
     check("直播流自动回退 ytdl_hook", r_live["fallback_ytdl"] is True)
 
+    # 老卡真实码率反转：VP9 3290kbps + VP9.2 HDR10 6691kbps + H.264 SDR 3558kbps → 老卡必须锁 H.264
+    old_gpu_inversion_info = {
+        "title": "Old GPU VP9/HDR Inversion",
+        "formats": [
+            {"format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3290,
+             "dynamic_range": "SDR", "vcodec": "vp9", "acodec": "none",
+             "protocol": "https", "url": "https://cdn.example/inv_vp9"},
+            {"format_id": "335", "width": 1920, "height": 1080, "fps": 60, "vbr": 6691,
+             "dynamic_range": "HDR10", "vcodec": "vp9.2", "acodec": "none",
+             "protocol": "https", "url": "https://cdn.example/inv_vp92_hdr"},
+            {"format_id": "299", "width": 1920, "height": 1080, "fps": 60, "vbr": 3558,
+             "dynamic_range": "SDR", "vcodec": "avc1.64002a", "acodec": "none",
+             "protocol": "https", "url": "https://cdn.example/inv_avc"},
+            {"format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128,
+             "protocol": "https", "url": "https://cdn.example/a"},
+        ],
+    }
+    r_inv = D.pick_yt_streams(old_gpu_inversion_info, p_1080_avc)
+    check("老卡真实码率反转场景必选 H.264（绝不选 VP9/VP9.2 HDR）",
+          r_inv["video_url"] == "https://cdn.example/inv_avc", r_inv.get("vdesc"))
+
+    fmt_1080 = D.build_ytdl_format(p_1080_avc)
+    check("1080p 老卡 ytdl-format 使用长边包围盒 [width<=1920][height<=1920] 且优先 avc1 排除 av01/vp9",
+          "[width<=1920][height<=1920]" in fmt_1080
+          and "vcodec^=avc1" in fmt_1080
+          and "vcodec!^=av01" in fmt_1080
+          and "vcodec!^=vp9" in fmt_1080,
+          fmt_1080)
+
     fmt_vp9 = D.build_ytdl_format(p_2k_vp9)
-    check("VP9 设备动态 ytdl-format 限制 1440、兼顾竖屏 width<=1440 且排除 av01",
-          "height<=1440" in fmt_vp9 and "width<=1440" in fmt_vp9 and "vcodec!^=av01" in fmt_vp9, fmt_vp9)
+    check("2K VP9 设备 ytdl-format 使用长边包围盒 [width<=2560][height<=2560] 且排除 av01",
+          "[width<=2560][height<=2560]" in fmt_vp9 and "vcodec!^=av01" in fmt_vp9, fmt_vp9)
+
+    fmt_4k = D.build_ytdl_format(p_4k_av1)
+    check("4K AV1 设备 ytdl-format 使用长边包围盒 [width<=3840][height<=3840]",
+          "[width<=3840][height<=3840]" in fmt_4k and "vcodec^=av01" in fmt_4k, fmt_4k)
 
     print("\n=== 4. 本机真实设备探测验证 ===")
     prof = D.detect_device_profile(force_refresh=True)
