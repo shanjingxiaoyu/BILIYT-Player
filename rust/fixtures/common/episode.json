@@ -1,0 +1,311 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Episode state machine, generation lock (gen), bounds checks, mpv event handling, and IPC loadfile command sequencing",
+  "sequence_cases": [
+    {
+      "name": "set_clamp_clear_and_yt_md_isolation",
+      "note": "Out-of-range index clamps to 0; empty list clamps to 0; clear resets index=-1, ctx=None, gen+1 so subsequent switch/EOF does nothing",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "P1" },
+            { "bvid": "BV2", "cid": 102, "title": "P2" },
+            { "bvid": "BV3", "cid": 103, "title": "P3" }
+          ],
+          "index": 5,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        {
+          "op": "assert_state",
+          "expected": { "ep_count": 3, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 }
+        },
+        {
+          "op": "set",
+          "episodes": [],
+          "index": 0,
+          "ctx": null
+        },
+        {
+          "op": "assert_state",
+          "expected": { "ep_count": 0, "index": 0, "has_ctx": false, "ctx_sessdata": null, "gen": 2 }
+        },
+        {
+          "op": "switch",
+          "direction": 1,
+          "mock_play": null
+        },
+        {
+          "op": "assert_state",
+          "expected": { "ep_count": 0, "index": 0, "has_ctx": false, "ctx_sessdata": null, "gen": 2 }
+        },
+        {
+          "op": "clear"
+        },
+        {
+          "op": "assert_state",
+          "expected": { "ep_count": 0, "index": -1, "has_ctx": false, "ctx_sessdata": null, "gen": 3 }
+        },
+        {
+          "op": "mpv_event",
+          "event": { "event": "property-change", "id": 2, "data": true }
+        },
+        {
+          "op": "assert_ipc_calls",
+          "expected": []
+        }
+      ]
+    },
+    {
+      "name": "switch_bounds_and_normal_navigation",
+      "note": "Clamps at start (-1) and end (+1); valid +1/-1 updates index and invokes IPC",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "第1集" },
+            { "bvid": "BV2", "cid": 102, "title": "第2集" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        { "op": "switch", "direction": -1, "mock_play": null },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        {
+          "op": "switch",
+          "direction": 1,
+          "mock_play": { "video_url": "https://cdn.example/v2.m4s", "audio_url": "https://cdn.example/a2.m4s", "vdesc": "4K", "adesc": "FLAC" }
+        },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 1, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        { "op": "switch", "direction": 1, "mock_play": null },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 1, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        {
+          "op": "switch",
+          "direction": -1,
+          "mock_play": { "video_url": "https://cdn.example/v1.m4s", "audio_url": null, "vdesc": "1080P", "adesc": "内置音轨" }
+        },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        {
+          "op": "assert_ipc_calls",
+          "expected": [
+            ["set_property", "force-media-title", "第2集"],
+            ["loadfile", "https://cdn.example/v2.m4s", "replace"],
+            ["audio-add", "https://cdn.example/a2.m4s", "select"],
+            ["set_property", "force-media-title", "第1集"],
+            ["loadfile", "https://cdn.example/v1.m4s", "replace"]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mpv_event_dispatch_rules",
+      "note": "property-change id=2 data===True and end-file reason=eof advance episode; data=False/1/other id/quit ignored",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "E1" },
+            { "bvid": "BV2", "cid": 102, "title": "E2" },
+            { "bvid": "BV3", "cid": 103, "title": "E3" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        { "op": "mpv_event", "event": { "event": "property-change", "id": 2, "data": false } },
+        { "op": "mpv_event", "event": { "event": "property-change", "id": 2, "data": 1 } },
+        { "op": "mpv_event", "event": { "event": "property-change", "id": 1, "data": true } },
+        { "op": "mpv_event", "event": { "event": "end-file", "reason": "quit" } },
+        { "op": "assert_state", "expected": { "ep_count": 3, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        {
+          "op": "mpv_event",
+          "event": { "event": "property-change", "id": 2, "data": true },
+          "mock_play": { "video_url": "https://cdn.example/v2.m4s", "audio_url": null, "vdesc": "4K", "adesc": "" }
+        },
+        { "op": "assert_state", "expected": { "ep_count": 3, "index": 1, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        {
+          "op": "mpv_event",
+          "event": { "event": "end-file", "reason": "eof" },
+          "mock_play": { "video_url": "https://cdn.example/v3.m4s", "audio_url": null, "vdesc": "4K", "adesc": "" }
+        },
+        { "op": "assert_state", "expected": { "ep_count": 3, "index": 2, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } }
+      ]
+    },
+    {
+      "name": "stale_gen_during_fetch_aborts_loadfile",
+      "note": "If clear_episode_state runs during playurl fetch, gen changes and _switch_episode discards loadfile",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "E1" },
+            { "bvid": "BV2", "cid": 102, "title": "E2" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        {
+          "op": "switch",
+          "direction": 1,
+          "mock_play": { "video_url": "https://cdn.example/v2.m4s", "audio_url": "https://cdn.example/a2.m4s", "vdesc": "4K", "adesc": "FLAC" },
+          "clear_during_fetch": true
+        },
+        { "op": "assert_state", "expected": { "ep_count": 0, "index": -1, "has_ctx": false, "ctx_sessdata": null, "gen": 2 } },
+        { "op": "assert_ipc_calls", "expected": [] }
+      ]
+    },
+    {
+      "name": "stale_gen_during_audio_sleep_aborts_audio_add_and_commit",
+      "note": "If clear_episode_state runs during 1s sleep before audio-add, audio-add is skipped and new state is preserved",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "E1" },
+            { "bvid": "BV2", "cid": 102, "title": "E2" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        {
+          "op": "switch",
+          "direction": 1,
+          "mock_play": { "video_url": "https://cdn.example/v2.m4s", "audio_url": "https://cdn.example/a2.m4s", "vdesc": "4K", "adesc": "FLAC" },
+          "clear_during_audio_sleep": true
+        },
+        { "op": "assert_state", "expected": { "ep_count": 0, "index": -1, "has_ctx": false, "ctx_sessdata": null, "gen": 2 } },
+        {
+          "op": "assert_ipc_calls",
+          "expected": [
+            ["set_property", "force-media-title", "E2"],
+            ["loadfile", "https://cdn.example/v2.m4s", "replace"]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "switch_lock_nonblocking_ignores_when_busy",
+      "note": "When _SWITCH_LOCK is already held, concurrent switch request is dropped",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "E1" },
+            { "bvid": "BV2", "cid": 102, "title": "E2" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        {
+          "op": "switch_while_locked",
+          "direction": 1
+        },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } },
+        { "op": "assert_ipc_calls", "expected": [] }
+      ]
+    },
+    {
+      "name": "ipc_loadfile_failure_keeps_index",
+      "note": "If loadfile IPC returns False, index is not incremented",
+      "steps": [
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "E1" },
+            { "bvid": "BV2", "cid": 102, "title": "E2" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "FAKE_SESSDATA_001", "pgc": false }
+        },
+        {
+          "op": "switch",
+          "direction": 1,
+          "mock_play": { "video_url": "https://cdn.example/v2.m4s", "audio_url": "https://cdn.example/a2.m4s", "vdesc": "4K", "adesc": "FLAC" },
+          "ipc_loadfile_fail": true
+        },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 0, "has_ctx": true, "ctx_sessdata": "FAKE_SESSDATA_001", "gen": 1 } }
+      ]
+    },
+    {
+      "name": "update_ctx_and_pgc_api_routing",
+      "note": "update_episode_ctx is no-op when ctx is None; updates in place when present; pgc=True routes switch to get_playurl_pgc",
+      "steps": [
+        { "op": "clear" },
+        { "op": "update_ctx", "fields": { "sessdata": "IGNORED" } },
+        { "op": "assert_state", "expected": { "ep_count": 0, "index": -1, "has_ctx": false, "ctx_sessdata": null, "gen": 1 } },
+        {
+          "op": "set",
+          "episodes": [
+            { "bvid": "BV1", "cid": 101, "title": "番剧1" },
+            { "bvid": "BV2", "cid": 102, "title": "番剧2" }
+          ],
+          "index": 0,
+          "ctx": { "sessdata": "OLD_SD", "pgc": true }
+        },
+        { "op": "update_ctx", "fields": { "sessdata": "NEW_SD" } },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 0, "has_ctx": true, "ctx_sessdata": "NEW_SD", "gen": 2 } },
+        {
+          "op": "switch",
+          "direction": 1,
+          "expect_pgc_api": true,
+          "mock_play": { "video_url": "https://cdn.example/pgc2.mp4", "audio_url": null, "vdesc": "480P", "adesc": "内置音轨(渐进式)" }
+        },
+        { "op": "assert_state", "expected": { "ep_count": 2, "index": 1, "has_ctx": true, "ctx_sessdata": "NEW_SD", "gen": 2 } }
+      ]
+    }
+  ],
+  "ipc_loadfile_cases": [
+    {
+      "name": "sanitize_title_comma_and_attach_audio",
+      "note": "Replaces ASCII comma ',' with Chinese '，' and sends set_property -> loadfile -> audio-add",
+      "input": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": "https://cdn.example/a.m4s",
+        "title": "标题A,第1集",
+        "loadfile_ok": true
+      },
+      "expected": {
+        "result": true,
+        "commands": [
+          ["set_property", "force-media-title", "标题A，第1集"],
+          ["loadfile", "https://cdn.example/v.m4s", "replace"],
+          ["audio-add", "https://cdn.example/a.m4s", "select"]
+        ]
+      }
+    },
+    {
+      "name": "no_audio_url_skips_audio_add",
+      "note": "Progressive durl omits audio-add",
+      "input": {
+        "video_url": "https://cdn.example/v.mp4",
+        "audio_url": null,
+        "title": "单流",
+        "loadfile_ok": true
+      },
+      "expected": {
+        "result": true,
+        "commands": [
+          ["set_property", "force-media-title", "单流"],
+          ["loadfile", "https://cdn.example/v.mp4", "replace"]
+        ]
+      }
+    },
+    {
+      "name": "loadfile_failure_returns_false_early",
+      "note": "Returns False immediately when loadfile fails without sending audio-add",
+      "input": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": "https://cdn.example/a.m4s",
+        "title": "失败",
+        "loadfile_ok": false
+      },
+      "expected": {
+        "result": false,
+        "commands": [
+          ["set_property", "force-media-title", "失败"],
+          ["loadfile", "https://cdn.example/v.m4s", "replace"]
+        ]
+      }
+    }
+  ]
+}

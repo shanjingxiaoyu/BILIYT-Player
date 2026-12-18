@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili direct-link launch_player mpv argv assembly & security redlines (no cookies-file, silent release without log-file)",
+  "cases": [
+    {
+      "name": "bili_release_silent_dash_with_lua",
+      "note": "Frozen release mode: SESSDATA via --http-header-fields, --audio-file present, --script present, NO --cookies-file, NO --log-file",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/video_4k.m4s",
+        "title": "测试标题 - 4K",
+        "audio_url": "https://cdn.example/audio_flac.m4s",
+        "sessdata": "FAKE_SESSDATA_001%2Cabc",
+        "frozen": true,
+        "env_log": null,
+        "lua_script_exists": true
+      },
+      "expected": {
+        "must_contain_exact": [
+          "mpv-portable/mpv.exe",
+          "https://cdn.example/video_4k.m4s",
+          "--force-media-title=测试标题 - 4K",
+          "--input-ipc-server=\\\\.\\pipe\\bili-mpv-ipc",
+          "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA=FAKE_SESSDATA_001%2Cabc",
+          "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+          "--audio-file=https://cdn.example/audio_flac.m4s"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir=",
+          "--script="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--log-file"
+        ],
+        "has_log_file": false,
+        "has_lua_script": true,
+        "has_audio_file": true
+      }
+    },
+    {
+      "name": "bili_release_silent_durl_no_audio_no_lua",
+      "note": "Frozen release mode with durl (audio_url=None) and missing bili-ipc.lua: omits --audio-file, --script, --log-file, --cookies-file",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/pgc_480p.mp4",
+        "title": "番剧480P",
+        "audio_url": null,
+        "sessdata": "FAKE_SESSDATA_002",
+        "frozen": true,
+        "env_log": null,
+        "lua_script_exists": false
+      },
+      "expected": {
+        "must_contain_exact": [
+          "mpv-portable/mpv.exe",
+          "https://cdn.example/pgc_480p.mp4",
+          "--force-media-title=番剧480P",
+          "--input-ipc-server=\\\\.\\pipe\\bili-mpv-ipc",
+          "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA=FAKE_SESSDATA_002"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--log-file",
+          "--audio-file",
+          "--script="
+        ],
+        "has_log_file": false,
+        "has_lua_script": false,
+        "has_audio_file": false
+      }
+    },
+    {
+      "name": "bili_dev_source_mode_includes_log_file",
+      "note": "Source mode (frozen=False) adds --log-file=...mpv.log while still never using --cookies-file",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/video.m4s",
+        "title": "开发模式",
+        "audio_url": "https://cdn.example/audio.m4s",
+        "sessdata": "FAKE_SESSDATA_003",
+        "frozen": false,
+        "env_log": null,
+        "lua_script_exists": true
+      },
+      "expected": {
+        "must_contain_exact": [
+          "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA=FAKE_SESSDATA_003",
+          "--audio-file=https://cdn.example/audio.m4s"
+        ],
+        "must_contain_prefixes": [
+          "--log-file=",
+          "--script="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file"
+        ],
+        "has_log_file": true,
+        "has_lua_script": true,
+        "has_audio_file": true
+      }
+    },
+    {
+      "name": "bili_frozen_with_env_log_override",
+      "note": "Frozen mode with BILIYTPLAYER_LOG=1 enables --log-file",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/video.m4s",
+        "title": "调试日志覆盖",
+        "audio_url": null,
+        "sessdata": "FAKE_SESSDATA_004",
+        "frozen": true,
+        "env_log": "1",
+        "lua_script_exists": false
+      },
+      "expected": {
+        "must_contain_exact": [
+          "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA=FAKE_SESSDATA_004"
+        ],
+        "must_contain_prefixes": [
+          "--log-file="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--audio-file",
+          "--script="
+        ],
+        "has_log_file": true,
+        "has_lua_script": false,
+        "has_audio_file": false
+      }
+    }
+  ]
+}

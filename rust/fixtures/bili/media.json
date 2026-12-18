@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili /pgc/review/user?media_id= parsing for resolve_md",
+  "cases": [
+    {
+      "name": "media_nested_episodes",
+      "note": "Prefers result.media.title and result.media.episodes[0]",
+      "input": {
+        "md_id": 28237147,
+        "response": {
+          "code": 0,
+          "result": {
+            "media": {
+              "title": "记录片电影",
+              "episodes": [
+                { "bvid": "BV1md0000001", "cid": 40001, "long_title": "正片全集" }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1md0000001",
+        "cid": 40001,
+        "title": "记录片电影 - 正片全集",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "media_fallback_result_episodes_and_share_copy",
+      "note": "Falls back to result.title and result.episodes when media fields are empty",
+      "input": {
+        "md_id": 28237148,
+        "response": {
+          "code": 0,
+          "result": {
+            "title": "外层标题",
+            "media": { "episodes": [] },
+            "episodes": [
+              { "bvid": "BV1md0000002", "cid": 40002, "share_copy": "剧场版" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1md0000002",
+        "cid": 40002,
+        "title": "外层标题 - 剧场版",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "media_empty_episodes_error",
+      "note": "Empty episodes raises RuntimeError",
+      "input": {
+        "md_id": 28237149,
+        "response": {
+          "code": 0,
+          "result": {
+            "media": { "title": "空媒体", "episodes": [] }
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "该媒体页下没有剧集"
+      }
+    },
+    {
+      "name": "media_nonzero_code_error",
+      "note": "Non-zero code raises RuntimeError",
+      "input": {
+        "md_id": 28237150,
+        "response": {
+          "code": -404,
+          "message": "媒体不存在"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取媒体信息失败"
+      }
+    },
+    {
+      "name": "media_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "md_id": 28237151,
+        "response": {
+          "result": {
+            "media": { "title": "x", "episodes": [{ "bvid": "BV1x", "cid": 1 }] }
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取媒体信息失败"
+      }
+    }
+  ]
+}

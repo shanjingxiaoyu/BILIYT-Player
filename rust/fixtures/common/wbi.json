@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili WBI mixin_key and enc_wbi signing vectors",
+  "mixin_cases": [
+    {
+      "name": "bilibili_docs_key_pair",
+      "input": {
+        "orig": "7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45"
+      },
+      "expected": "ea1db124af3c7062474693fa704f4ff8"
+    }
+  ],
+  "sign_cases": [
+    {
+      "name": "known_vector",
+      "note": "Standard ascending key sort + wts + MD5 w_rid",
+      "input": {
+        "params": [
+          ["foo", "114"],
+          ["bar", "514"],
+          ["baz", "1919810"]
+        ],
+        "img_key": "7cd084941338484aae1ad9425b84077c",
+        "sub_key": "4932caff0ff746eab6f01bf08b70ac45",
+        "wts": 1702204169
+      },
+      "expected": {
+        "signed_params": [
+          ["bar", "514"],
+          ["baz", "1919810"],
+          ["foo", "114"],
+          ["wts", "1702204169"],
+          ["w_rid", "6149fdadf571698ca7e6a567265cd0ee"]
+        ],
+        "query_string": "bar=514&baz=1919810&foo=114&wts=1702204169&w_rid=6149fdadf571698ca7e6a567265cd0ee",
+        "w_rid": "6149fdadf571698ca7e6a567265cd0ee"
+      }
+    },
+    {
+      "name": "chinese_utf8_and_space_quote_plus",
+      "note": "UTF-8 percent-encoding and space -> '+' via urlencode/quote_plus",
+      "input": {
+        "params": [
+          ["q", "中文 视频 测试"],
+          ["extra", "a b+c/d~e_f.g-h"]
+        ],
+        "img_key": "7cd084941338484aae1ad9425b84077c",
+        "sub_key": "4932caff0ff746eab6f01bf08b70ac45",
+        "wts": 1700000000
+      },
+      "expected": {
+        "signed_params": [
+          ["extra", "a b+c/d~e_f.g-h"],
+          ["q", "中文 视频 测试"],
+          ["wts", "1700000000"],
+          ["w_rid", "71882141f5d636d454e0596443ad0691"]
+        ],
+        "query_string": "extra=a+b%2Bc%2Fd~e_f.g-h&q=%E4%B8%AD%E6%96%87+%E8%A7%86%E9%A2%91+%E6%B5%8B%E8%AF%95&wts=1700000000&w_rid=71882141f5d636d454e0596443ad0691",
+        "w_rid": "71882141f5d636d454e0596443ad0691"
+      }
+    },
+    {
+      "name": "special_chars_filtered_and_wts_overwritten",
+      "note": "Filters characters in !'()* and overwrites pre-existing wts",
+      "input": {
+        "params": [
+          ["q", "a!b'c(d)e*f"],
+          ["wts", "1"]
+        ],
+        "img_key": "7cd084941338484aae1ad9425b84077c",
+        "sub_key": "4932caff0ff746eab6f01bf08b70ac45",
+        "wts": 42
+      },
+      "expected": {
+        "signed_params": [
+          ["q", "abcdef"],
+          ["wts", "42"],
+          ["w_rid", "ae8b9d0c099641bb6f7f0175e3aacc93"]
+        ],
+        "query_string": "q=abcdef&wts=42&w_rid=ae8b9d0c099641bb6f7f0175e3aacc93",
+        "w_rid": "ae8b9d0c099641bb6f7f0175e3aacc93"
+      }
+    },
+    {
+      "name": "duplicate_key_last_wins",
+      "note": "Duplicate parameter keys follow Python dict last-wins semantics",
+      "input": {
+        "params": [
+          ["a", "1"],
+          ["a", "2"]
+        ],
+        "img_key": "7cd084941338484aae1ad9425b84077c",
+        "sub_key": "4932caff0ff746eab6f01bf08b70ac45",
+        "wts": 42
+      },
+      "expected": {
+        "signed_params": [
+          ["a", "2"],
+          ["wts", "42"],
+          ["w_rid", "d63989dfdab4ae7242588833159111c1"]
+        ],
+        "query_string": "a=2&wts=42&w_rid=d63989dfdab4ae7242588833159111c1",
+        "w_rid": "d63989dfdab4ae7242588833159111c1"
+      }
+    },
+    {
+      "name": "playurl_params",
+      "note": "Real get_playurl parameter set",
+      "input": {
+        "params": [
+          ["bvid", "BV1xx411c7mD"],
+          ["cid", "10001"],
+          ["qn", "126"],
+          ["fnver", "0"],
+          ["fnval", "4048"],
+          ["fourk", "1"]
+        ],
+        "img_key": "7cd084941338484aae1ad9425b84077c",
+        "sub_key": "4932caff0ff746eab6f01bf08b70ac45",
+        "wts": 1734500000
+      },
+      "expected": {
+        "signed_params": [
+          ["bvid", "BV1xx411c7mD"],
+          ["cid", "10001"],
+          ["fnval", "4048"],
+          ["fnver", "0"],
+          ["fourk", "1"],
+          ["qn", "126"],
+          ["wts", "1734500000"],
+          ["w_rid", "1b777ec39a5c93cd59bf33b486637957"]
+        ],
+        "query_string": "bvid=BV1xx411c7mD&cid=10001&fnval=4048&fnver=0&fourk=1&qn=126&wts=1734500000&w_rid=1b777ec39a5c93cd59bf33b486637957",
+        "w_rid": "1b777ec39a5c93cd59bf33b486637957"
+      }
+    }
+  ]
+}

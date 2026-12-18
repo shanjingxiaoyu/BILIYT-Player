@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "QR login state machine (qr_login_sessdata): generate/poll status codes, buvid3 forwarding, Set-Cookie & data.url fallback",
+  "cases": [
+    {
+      "name": "poll_86101_86090_success_cookie_with_buvid3",
+      "note": "Forwards buvid3 from generate Set-Cookie to poll; handles 86101 -> 86090 -> 0 with Set-Cookie SESSDATA",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n中文头: 兼容\r\nset-cookie: b_nut=1700000000; Path=/\r\nSet-Cookie: buvid3=FAKE_BUVID3_001; Path=/; Domain=.bilibili.com\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/x/passport-login/web/qrcode?x=1\",\"qrcode_key\":\"QR_KEY_001\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":86101,\"message\":\"未扫码\"}}",
+            "raise_error": null
+          },
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":86090,\"message\":\"二维码已扫码未确认\"}}",
+            "raise_error": null
+          },
+          {
+            "headers": "HTTP/1.1 200 OK\r\nset-cookie: SESSDATA=FAKE_SESSDATA_COOKIE_001; Path=/; HttpOnly\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":0,\"url\":\"https://passport.biligame.com/x/passport-login/web/crossDomain?SESSDATA=FALLBACK_IGNORED\"}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": "FAKE_SESSDATA_COOKIE_001",
+        "saved_env_contains": "SESSDATA=FAKE_SESSDATA_COOKIE_001",
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_001", "cookie": "buvid3=FAKE_BUVID3_001" },
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_001", "cookie": "buvid3=FAKE_BUVID3_001" },
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_001", "cookie": "buvid3=FAKE_BUVID3_001" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录", "已扫码，请在手机上确认…", "登录成功！"]
+      }
+    },
+    {
+      "name": "poll_success_fallback_data_url",
+      "note": "When Set-Cookie lacks SESSDATA, falls back to data.url query param",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/qr\",\"qrcode_key\":\"QR_KEY_002\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":0,\"url\":\"https://passport.biligame.com/crossDomain?DedeUserID=12345&SESSDATA=FAKE_SESSDATA_URL_002&bili_jct=fake_jct_token\"}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": "FAKE_SESSDATA_URL_002",
+        "saved_env_contains": "SESSDATA=FAKE_SESSDATA_URL_002",
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_002", "cookie": "" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录", "登录成功！"]
+      }
+    },
+    {
+      "name": "poll_code_0_missing_sessdata_returns_none",
+      "note": "code=0 without SESSDATA in either Set-Cookie or data.url returns None",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/qr\",\"qrcode_key\":\"QR_KEY_003\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":0,\"url\":\"https://passport.biligame.com/crossDomain?DedeUserID=12345\"}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": null,
+        "saved_env_contains": null,
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_003", "cookie": "" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录"]
+      }
+    },
+    {
+      "name": "poll_86038_expired_returns_none",
+      "note": "86038 stops polling immediately and returns None",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/qr\",\"qrcode_key\":\"QR_KEY_004\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":86038,\"message\":\"二维码已失效\"}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": null,
+        "saved_env_contains": null,
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_004", "cookie": "" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录"]
+      }
+    },
+    {
+      "name": "poll_unknown_code_continues_then_succeeds",
+      "note": "Unknown poll code (e.g. 99999) continues polling until success or cancel/timeout",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/qr\",\"qrcode_key\":\"QR_KEY_005\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":99999}}",
+            "raise_error": null
+          },
+          {
+            "headers": "HTTP/1.1 200 OK\r\nSet-Cookie: SESSDATA=FAKE_SESSDATA_005; Path=/\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":0}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": "FAKE_SESSDATA_005",
+        "saved_env_contains": "SESSDATA=FAKE_SESSDATA_005",
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_005", "cookie": "" },
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_005", "cookie": "" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录", "登录成功！"]
+      }
+    },
+    {
+      "name": "poll_cancelled_returns_none",
+      "note": "Cancel event set after first poll exits loop cleanly with None",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":0,\"data\":{\"url\":\"https://passport.bilibili.com/qr\",\"qrcode_key\":\"QR_KEY_006\"}}",
+          "raise_error": null
+        },
+        "polls": [
+          {
+            "headers": "HTTP/1.1 200 OK\r\n",
+            "body": "{\"code\":0,\"data\":{\"code\":86101}}",
+            "raise_error": null
+          }
+        ],
+        "cancel_after_polls": 1
+      },
+      "expected": {
+        "sessdata": null,
+        "saved_env_contains": null,
+        "poll_requests": [
+          { "path": "/x/passport-login/web/qrcode/poll?qrcode_key=QR_KEY_006", "cookie": "" }
+        ],
+        "statuses_contain": ["请用 B 站 App 扫码登录"]
+      }
+    },
+    {
+      "name": "generate_nonzero_code_fails",
+      "note": "generate code != 0 returns None without polling",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "{\"code\":-400,\"message\":\"请求错误\"}",
+          "raise_error": null
+        },
+        "polls": [],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": null,
+        "saved_env_contains": null,
+        "poll_requests": [],
+        "statuses_contain": []
+      }
+    },
+    {
+      "name": "generate_invalid_json_fails",
+      "note": "Malformed JSON from generate returns None without polling",
+      "input": {
+        "generate": {
+          "headers": "HTTP/1.1 200 OK\r\n",
+          "body": "not-json",
+          "raise_error": null
+        },
+        "polls": [],
+        "cancel_after_polls": null
+      },
+      "expected": {
+        "sessdata": null,
+        "saved_env_contains": null,
+        "poll_requests": [],
+        "statuses_contain": []
+      }
+    }
+  ]
+}

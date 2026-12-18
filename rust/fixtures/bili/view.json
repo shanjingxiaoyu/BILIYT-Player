@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili /x/web-interface/view parsing for get_cid_and_title and fetch_episode_list('bili')",
+  "cid_title_cases": [
+    {
+      "name": "single_page_video",
+      "note": "Single page omits - P1 suffix",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 1,
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "单P测试视频",
+            "cid": 10001,
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "第一部分" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 10001,
+        "title": "单P测试视频",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "multi_page_hit_p2",
+      "note": "Multi-page selects matching page and formats title as '<base> - P<p> <part>'",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 2,
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "合集教程",
+            "cid": 10001,
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "上集" },
+              { "page": 2, "cid": 10002, "part": "下集" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 10002,
+        "title": "合集教程 - P2 下集",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "multi_page_out_of_range_fallback_p1",
+      "note": "Out-of-range page falls back to pages[0] and uses its actual page number",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 99,
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "合集教程",
+            "cid": 10001,
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "上集" },
+              { "page": 2, "cid": 10002, "part": "下集" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 10001,
+        "title": "合集教程 - P1 上集",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "multi_page_empty_part_no_trailing_space",
+      "note": "Empty/whitespace part strips trailing space",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 2,
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "合集",
+            "cid": 10001,
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "上" },
+              { "page": 2, "cid": 10002, "part": "   " }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 10002,
+        "title": "合集 - P2",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "no_pages_fallback_data_cid",
+      "note": "Missing or empty pages falls back to data.cid and data.title",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 1,
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "无pages视频",
+            "cid": 7777
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 7777,
+        "title": "无pages视频",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "missing_title_fallback_bvid",
+      "note": "Missing data.title falls back to bvid",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 1,
+        "response": {
+          "code": 0,
+          "data": {
+            "cid": 8888
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "cid": 8888,
+        "title": "BV1xx411c7mD",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "nonzero_code_error",
+      "note": "Non-zero code raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 1,
+        "response": {
+          "code": -404,
+          "message": "啥都木有"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取视频信息失败"
+      }
+    },
+    {
+      "name": "missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "p": 1,
+        "response": {
+          "data": {
+            "cid": 10001
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取视频信息失败"
+      }
+    }
+  ],
+  "episode_list_cases": [
+    {
+      "name": "bili_single_page_list",
+      "note": "Single page episode list uses base title",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "单P视频",
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "正片" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "episodes": [
+          { "bvid": "BV1xx411c7mD", "cid": 10001, "title": "单P视频" }
+        ],
+        "error_contains": null
+      }
+    },
+    {
+      "name": "bili_multi_page_list",
+      "note": "Multi-page episode list formats each page and trims empty part",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "response": {
+          "code": 0,
+          "data": {
+            "title": "多P系列",
+            "pages": [
+              { "page": 1, "cid": 10001, "part": "导论" },
+              { "page": 2, "cid": 10002, "part": "" },
+              { "page": 3, "cid": 10003, "part": "实战" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "episodes": [
+          { "bvid": "BV1xx411c7mD", "cid": 10001, "title": "多P系列 - P1 导论" },
+          { "bvid": "BV1xx411c7mD", "cid": 10002, "title": "多P系列 - P2" },
+          { "bvid": "BV1xx411c7mD", "cid": 10003, "title": "多P系列 - P3 实战" }
+        ],
+        "error_contains": null
+      }
+    },
+    {
+      "name": "bili_episode_list_missing_code",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "response": {
+          "data": { "title": "x", "pages": [] }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "episodes": null,
+        "error_contains": "获取视频信息失败"
+      }
+    }
+  ]
+}

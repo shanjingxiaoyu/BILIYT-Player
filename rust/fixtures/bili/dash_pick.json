@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili DASH stream selection rules (pick_dolby_streams)",
+  "cases": [
+    {
+      "name": "bitrate_beats_codec_at_4k",
+      "note": "Same resolution id=120 (4K): higher bandwidth AVC (9273k) beats lower bandwidth AV1 (3333k)",
+      "input": {
+        "video": [
+          { "id": 120, "bandwidth": 3333000, "codecid": 13, "codecs": "av01.0.08M.08", "baseUrl": "https://cdn.example/4k_av1.m4s" },
+          { "id": 120, "bandwidth": 6100000, "codecid": 12, "codecs": "hev1.1.6.L150", "baseUrl": "https://cdn.example/4k_hevc.m4s" },
+          { "id": 120, "bandwidth": 9273000, "codecid": 7, "codecs": "avc1.640033", "baseUrl": "https://cdn.example/4k_avc.m4s" }
+        ],
+        "audio": []
+      },
+      "expected": {
+        "video_url": "https://cdn.example/4k_avc.m4s",
+        "audio_url": null,
+        "vdesc": "AVC/H.264 id=120 avc1.640033",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "codec_weight_tiebreaker_av1_hevc_avc",
+      "note": "Exact same id and bandwidth: codec weight AV1(13) > HEVC(12) > AVC(7) breaks ties",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 5000000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/avc.m4s" },
+          { "id": 80, "bandwidth": 5000000, "codecid": 12, "codecs": "hev1", "baseUrl": "https://cdn.example/hevc.m4s" },
+          { "id": 80, "bandwidth": 5000000, "codecid": 13, "codecs": "av01", "baseUrl": "https://cdn.example/av1.m4s" }
+        ],
+        "audio": []
+      },
+      "expected": {
+        "video_url": "https://cdn.example/av1.m4s",
+        "audio_url": null,
+        "vdesc": "AV1 极清 id=80 av01",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "resolution_id_dominates_bitrate",
+      "note": "Higher resolution id=120 beats lower resolution id=80 even with lower bitrate",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 20000000, "codecid": 13, "codecs": "av01", "baseUrl": "https://cdn.example/1080p.m4s" },
+          { "id": 120, "bandwidth": 1000000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/4k.m4s" }
+        ],
+        "audio": []
+      },
+      "expected": {
+        "video_url": "https://cdn.example/4k.m4s",
+        "audio_url": null,
+        "vdesc": "AVC/H.264 id=120 avc1",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "tie_stable_keeps_first",
+      "note": "Complete tie on (id, bandwidth, codecid) preserves first element (Python sorted reverse=True stability)",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 5000000, "codecid": 13, "codecs": "av01", "baseUrl": "https://cdn.example/v_first.m4s" },
+          { "id": 80, "bandwidth": 5000000, "codecid": 13, "codecs": "av01", "baseUrl": "https://cdn.example/v_second.m4s" }
+        ],
+        "audio": [
+          { "id": 30280, "bandwidth": 320000, "codecs": "mp4a", "baseUrl": "https://cdn.example/a_first.m4s" },
+          { "id": 30280, "bandwidth": 320000, "codecs": "mp4a", "baseUrl": "https://cdn.example/a_second.m4s" }
+        ]
+      },
+      "expected": {
+        "video_url": "https://cdn.example/v_first.m4s",
+        "audio_url": "https://cdn.example/a_first.m4s",
+        "vdesc": "AV1 极清 id=80 av01",
+        "adesc": "普通音频 id=30280 mp4a"
+      }
+    },
+    {
+      "name": "dolby_vision_ignored_when_normal_exists",
+      "note": "Normal video stream takes precedence over dolby.video",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 2000000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/normal.m4s" }
+        ],
+        "dolby": {
+          "video": [
+            { "id": 126, "bandwidth": 12000000, "codecid": 12, "codecs": "dvh1", "baseUrl": "https://cdn.example/dv.m4s" }
+          ]
+        }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/normal.m4s",
+        "audio_url": null,
+        "vdesc": "AVC/H.264 id=80 avc1",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "dolby_vision_fallback_when_no_normal_video",
+      "note": "Uses dolby.video only when dash.video is empty",
+      "input": {
+        "video": [],
+        "dolby": {
+          "video": [
+            { "id": 126, "bandwidth": 12000000, "codecid": 12, "codecs": "dvh1", "baseUrl": "https://cdn.example/dv.m4s" }
+          ]
+        }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/dv.m4s",
+        "audio_url": null,
+        "vdesc": "杜比视界(Dolby Vision) [兼容性警告]",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "dolby_vision_fallback_when_normal_video_url_missing",
+      "note": "Falls back to dolby.video when normal video yields no URL",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 2000000, "codecid": 7, "codecs": "avc1", "baseUrl": "", "backupUrl": [] }
+        ],
+        "dolby": {
+          "video": [
+            { "id": 126, "bandwidth": 12000000, "codecid": 12, "codecs": "dvh1", "baseUrl": "https://cdn.example/dv.m4s" }
+          ]
+        }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/dv.m4s",
+        "audio_url": null,
+        "vdesc": "杜比视界(Dolby Vision) [兼容性警告]",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "audio_priority_atmos_over_flac_over_normal",
+      "note": "Dolby Atmos beats FLAC and normal audio",
+      "input": {
+        "video": [{ "id": 80, "bandwidth": 1000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/v.m4s" }],
+        "audio": [{ "id": 30280, "bandwidth": 320000, "codecs": "mp4a", "baseUrl": "https://cdn.example/aac.m4s" }],
+        "flac": { "audio": { "id": 30251, "bandwidth": 1500000, "codecs": "fLaC", "baseUrl": "https://cdn.example/flac.m4s" } },
+        "dolby": { "audio": [{ "id": 30250, "bandwidth": 448000, "codecs": "ec-3", "baseUrl": "https://cdn.example/atmos.m4s" }] }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": "https://cdn.example/atmos.m4s",
+        "vdesc": "AVC/H.264 id=80 avc1",
+        "adesc": "杜比全景声(Dolby Atmos/E-AC-3)"
+      }
+    },
+    {
+      "name": "audio_priority_flac_over_normal",
+      "note": "FLAC beats normal audio when dolby.audio is absent",
+      "input": {
+        "video": [{ "id": 80, "bandwidth": 1000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/v.m4s" }],
+        "audio": [{ "id": 30280, "bandwidth": 320000, "codecs": "mp4a", "baseUrl": "https://cdn.example/aac.m4s" }],
+        "flac": { "audio": { "id": 30251, "bandwidth": 1500000, "codecs": "fLaC", "baseUrl": "https://cdn.example/flac.m4s" } },
+        "dolby": { "audio": [] }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": "https://cdn.example/flac.m4s",
+        "vdesc": "AVC/H.264 id=80 avc1",
+        "adesc": "FLAC 无损"
+      }
+    },
+    {
+      "name": "audio_empty_flac_obj_falls_back_to_highest_normal",
+      "note": "flac.audio={} is falsy and falls back to highest-bandwidth normal audio",
+      "input": {
+        "video": [{ "id": 80, "bandwidth": 1000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/v.m4s" }],
+        "audio": [
+          { "id": 30216, "bandwidth": 64000, "codecs": "mp4a.40.2", "baseUrl": "https://cdn.example/a_low.m4s" },
+          { "id": 30280, "bandwidth": 320000, "codecs": "mp4a.40.2", "baseUrl": "https://cdn.example/a_high.m4s" }
+        ],
+        "flac": { "audio": {} }
+      },
+      "expected": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": "https://cdn.example/a_high.m4s",
+        "vdesc": "AVC/H.264 id=80 avc1",
+        "adesc": "普通音频 id=30280 mp4a.40.2"
+      }
+    },
+    {
+      "name": "unknown_codecid_and_missing_codecs",
+      "note": "Unknown codecid formats as codec<id>; omitted codecs defaults to '?'",
+      "input": {
+        "video": [
+          { "id": 80, "bandwidth": 1000, "codecid": 99, "baseUrl": "https://cdn.example/v.m4s" }
+        ],
+        "audio": []
+      },
+      "expected": {
+        "video_url": "https://cdn.example/v.m4s",
+        "audio_url": null,
+        "vdesc": "codec99 id=80 ?",
+        "adesc": ""
+      }
+    },
+    {
+      "name": "empty_dash",
+      "note": "Completely empty dash returns None URLs and empty descriptions",
+      "input": {},
+      "expected": {
+        "video_url": null,
+        "audio_url": null,
+        "vdesc": "",
+        "adesc": ""
+      }
+    }
+  ]
+}

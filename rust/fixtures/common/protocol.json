@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_yt_player.pyw",
+  "description": "biliyt:// protocol URL parsing (_parse_protocol_url): allow http(s)://, reject dangerous schemes and malformed inputs",
+  "cases": [
+    {
+      "name": "valid_percent_encoded_https_bili",
+      "note": "Decodes percent-encoded https:// URL with query parameters",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD%3Fp%3D2%26spm%3D333"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": "https://www.bilibili.com/video/BV1xx411c7mD?p=2&spm=333",
+        "python_raises": null
+      }
+    },
+    {
+      "name": "valid_http_and_case_insensitive_schemes",
+      "note": "Accepts uppercase BILIYT:// and HTTP:// schemes and trims whitespace",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "BILIYT://open?url=%20HTTP%3A%2F%2Fexample.com%2Fvideo%20"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": "HTTP://example.com/video",
+        "python_raises": null
+      }
+    },
+    {
+      "name": "unencoded_ampersand_split_by_parse_qs",
+      "note": "Unencoded '&' in inner query splits at parse_qs boundary",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=https://www.bilibili.com/video/BV1xx411c7mD?p=2&from=search"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_file_scheme",
+      "note": "Blocks file:// scheme",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=file:///C:/Windows/win.ini"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_cmd_scheme",
+      "note": "Blocks cmd:// scheme",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=cmd://calc.exe"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_javascript_scheme",
+      "note": "Blocks javascript: scheme",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=javascript:alert(1)"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_data_scheme",
+      "note": "Blocks data: scheme",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=data:text/html,%3Cscript%3Ealert(1)%3C/script%3E"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_missing_url_param",
+      "note": "Protocol URL without url query param returns (True, None)",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?other=https://bilibili.com"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_empty_url_param",
+      "note": "Empty url= returns (True, None)",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url="]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "reject_malformed_non_url_string",
+      "note": "Malformed non-http string returns (True, None)",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=not-a-valid-url"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "malformed_ipv6_authority_raises_in_python",
+      "note": "Python urllib.parse.urlparse raises ValueError on invalid IPv6 host; Rust must reject safely without panicking",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://[::1"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": null,
+        "python_raises": "ValueError"
+      }
+    },
+    {
+      "name": "no_protocol_arg_and_argv0_ignored",
+      "note": "argv[0] is always skipped; normal CLI args yield (False, None)",
+      "input": {
+        "argv": ["biliyt://open?url=https://ignored.example", "--silent"]
+      },
+      "expected": {
+        "saw_proto": false,
+        "url": null,
+        "python_raises": null
+      }
+    },
+    {
+      "name": "multiple_args_first_bad_second_valid",
+      "note": "Continues scanning argv after rejected protocol arg",
+      "input": {
+        "argv": ["BiliYTPlayer.exe", "biliyt://open?url=file:///bad", "biliyt://open?url=https://youtu.be/dQw4w9WgXcQ"]
+      },
+      "expected": {
+        "saw_proto": true,
+        "url": "https://youtu.be/dQw4w9WgXcQ",
+        "python_raises": null
+      }
+    }
+  ]
+}

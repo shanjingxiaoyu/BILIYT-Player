@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_yt_player.pyw",
+  "description": "Link recognition priority (bili > yt > ep > ss > md), multi-P extraction, and deduplication queue",
+  "match_cases": [
+    {
+      "name": "bv_plain_default_p1",
+      "note": "Standard bilibili BV URL defaults to p=1",
+      "input": { "text": "https://www.bilibili.com/video/BV1xx411c7mD" },
+      "expected": { "matched": true, "type": "bili", "id": "BV1xx411c7mD", "page": 1, "dedup_key": "bili:BV1xx411c7mD_p1" }
+    },
+    {
+      "name": "bv_with_query_p_param",
+      "note": "Extracts ?p= or &p= page parameter",
+      "input": { "text": "https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333.999&p=12" },
+      "expected": { "matched": true, "type": "bili", "id": "BV1xx411c7mD", "page": 12, "dedup_key": "bili:BV1xx411c7mD_p12" }
+    },
+    {
+      "name": "bv_embedded_and_overlong_13_chars",
+      "note": "Embedded in Chinese text; regex takes exactly BV + 10 alphanumeric chars",
+      "input": { "text": "分享视频 BV1xx411c7mDXYZ 给你看看" },
+      "expected": { "matched": true, "type": "bili", "id": "BV1xx411c7mD", "page": 1, "dedup_key": "bili:BV1xx411c7mD_p1" }
+    },
+    {
+      "name": "bv_too_short_no_match",
+      "note": "BV with fewer than 10 trailing chars does not match",
+      "input": { "text": "BV1xx411c7" },
+      "expected": { "matched": false, "type": null, "id": null, "page": null, "dedup_key": null }
+    },
+    {
+      "name": "yt_watch",
+      "note": "YouTube watch?v= URL",
+      "input": { "text": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s" },
+      "expected": { "matched": true, "type": "yt", "id": "dQw4w9WgXcQ", "page": null, "dedup_key": "yt:dQw4w9WgXcQ" }
+    },
+    {
+      "name": "yt_shorts",
+      "note": "YouTube shorts/ URL",
+      "input": { "text": "https://www.youtube.com/shorts/aBcDeFgHiJk" },
+      "expected": { "matched": true, "type": "yt", "id": "aBcDeFgHiJk", "page": null, "dedup_key": "yt:aBcDeFgHiJk" }
+    },
+    {
+      "name": "yt_live",
+      "note": "YouTube live/ URL",
+      "input": { "text": "https://www.youtube.com/live/aBc_eFg-iJk?feature=share" },
+      "expected": { "matched": true, "type": "yt", "id": "aBc_eFg-iJk", "page": null, "dedup_key": "yt:aBc_eFg-iJk" }
+    },
+    {
+      "name": "yt_youtu_be",
+      "note": "YouTube short domain youtu.be/",
+      "input": { "text": "https://youtu.be/dQw4w9WgXcQ?t=42" },
+      "expected": { "matched": true, "type": "yt", "id": "dQw4w9WgXcQ", "page": null, "dedup_key": "yt:dQw4w9WgXcQ" }
+    },
+    {
+      "name": "yt_leftmost_match_wins",
+      "note": "Single YT_RE matches leftmost occurrence in text",
+      "input": { "text": "youtube.com/watch?v=AAAAAAAAAAA youtu.be/BBBBBBBBBBB" },
+      "expected": { "matched": true, "type": "yt", "id": "AAAAAAAAAAA", "page": null, "dedup_key": "yt:AAAAAAAAAAA" }
+    },
+    {
+      "name": "yt_too_short_no_match",
+      "note": "YouTube ID shorter than 11 chars does not match",
+      "input": { "text": "https://youtu.be/short123" },
+      "expected": { "matched": false, "type": null, "id": null, "page": null, "dedup_key": null }
+    },
+    {
+      "name": "bangumi_ep",
+      "note": "Bangumi episode /ep<digits>",
+      "input": { "text": "https://www.bilibili.com/bangumi/play/ep123456?spm_id_from=333" },
+      "expected": { "matched": true, "type": "ep", "id": "123456", "page": null, "dedup_key": "ep:123456" }
+    },
+    {
+      "name": "bangumi_ss",
+      "note": "Bangumi season /ss<digits>",
+      "input": { "text": "https://www.bilibili.com/bangumi/play/ss28747" },
+      "expected": { "matched": true, "type": "ss", "id": "28747", "page": null, "dedup_key": "ss:28747" }
+    },
+    {
+      "name": "bangumi_md",
+      "note": "Bangumi media /md<digits>",
+      "input": { "text": "https://www.bilibili.com/bangumi/media/md28237147" },
+      "expected": { "matched": true, "type": "md", "id": "28237147", "page": null, "dedup_key": "md:28237147" }
+    },
+    {
+      "name": "priority_bili_beats_yt_ep_ss_md_by_type_not_position",
+      "note": "Pattern order is bili > yt > ep > ss > md regardless of text position",
+      "input": { "text": "/md111 /ss222 /ep333 youtu.be/dQw4w9WgXcQ BV1xx411c7mD" },
+      "expected": { "matched": true, "type": "bili", "id": "BV1xx411c7mD", "page": 1, "dedup_key": "bili:BV1xx411c7mD_p1" }
+    },
+    {
+      "name": "priority_yt_beats_ep",
+      "note": "yt beats ep even when ep appears earlier in text",
+      "input": { "text": "https://www.bilibili.com/bangumi/play/ep333 https://youtu.be/dQw4w9WgXcQ" },
+      "expected": { "matched": true, "type": "yt", "id": "dQw4w9WgXcQ", "page": null, "dedup_key": "yt:dQw4w9WgXcQ" }
+    },
+    {
+      "name": "priority_ep_beats_ss_and_md",
+      "note": "ep beats ss and md even when md/ss appear earlier",
+      "input": { "text": "/md111 /ss222 /ep333" },
+      "expected": { "matched": true, "type": "ep", "id": "333", "page": null, "dedup_key": "ep:333" }
+    },
+    {
+      "name": "priority_ss_beats_md",
+      "note": "ss beats md even when md appears earlier",
+      "input": { "text": "/md111 /ss222" },
+      "expected": { "matched": true, "type": "ss", "id": "222", "page": null, "dedup_key": "ss:222" }
+    },
+    {
+      "name": "plain_text_no_match",
+      "note": "Unrelated URL or text returns None",
+      "input": { "text": "https://example.com/watch?v=12345" },
+      "expected": { "matched": false, "type": null, "id": null, "page": null, "dedup_key": null }
+    }
+  ],
+  "enqueue_sequences": [
+    {
+      "name": "bili_page_switch_not_deduped_and_repeat_deduped",
+      "note": "Same BV with different ?p= enqueues both; repeating same page is deduplicated; refresh clears history",
+      "steps": [
+        { "action": "enqueue", "text": "https://www.bilibili.com/video/BV1xx411c7mD?p=1", "expected_enqueued": true, "expected_task": ["bili", "BV1xx411c7mD", 1] },
+        { "action": "enqueue", "text": "https://www.bilibili.com/video/BV1xx411c7mD", "expected_enqueued": false, "expected_task": null },
+        { "action": "enqueue", "text": "https://www.bilibili.com/video/BV1xx411c7mD?p=2", "expected_enqueued": true, "expected_task": ["bili", "BV1xx411c7mD", 2] },
+        { "action": "refresh", "text": null, "expected_enqueued": false, "expected_task": null },
+        { "action": "enqueue", "text": "https://www.bilibili.com/video/BV1xx411c7mD?p=1", "expected_enqueued": true, "expected_task": ["bili", "BV1xx411c7mD", 1] }
+      ]
+    },
+    {
+      "name": "recent_ids_maxlen_20_eviction",
+      "note": "After 20 distinct links, the 21st evicts the 1st so the 1st can be enqueued again",
+      "steps": [
+        { "action": "enqueue", "text": "/ep1", "expected_enqueued": true, "expected_task": ["ep", "1", null] },
+        { "action": "enqueue", "text": "/ep2", "expected_enqueued": true, "expected_task": ["ep", "2", null] },
+        { "action": "enqueue", "text": "/ep3", "expected_enqueued": true, "expected_task": ["ep", "3", null] },
+        { "action": "enqueue", "text": "/ep4", "expected_enqueued": true, "expected_task": ["ep", "4", null] },
+        { "action": "enqueue", "text": "/ep5", "expected_enqueued": true, "expected_task": ["ep", "5", null] },
+        { "action": "enqueue", "text": "/ep6", "expected_enqueued": true, "expected_task": ["ep", "6", null] },
+        { "action": "enqueue", "text": "/ep7", "expected_enqueued": true, "expected_task": ["ep", "7", null] },
+        { "action": "enqueue", "text": "/ep8", "expected_enqueued": true, "expected_task": ["ep", "8", null] },
+        { "action": "enqueue", "text": "/ep9", "expected_enqueued": true, "expected_task": ["ep", "9", null] },
+        { "action": "enqueue", "text": "/ep10", "expected_enqueued": true, "expected_task": ["ep", "10", null] },
+        { "action": "enqueue", "text": "/ep11", "expected_enqueued": true, "expected_task": ["ep", "11", null] },
+        { "action": "enqueue", "text": "/ep12", "expected_enqueued": true, "expected_task": ["ep", "12", null] },
+        { "action": "enqueue", "text": "/ep13", "expected_enqueued": true, "expected_task": ["ep", "13", null] },
+        { "action": "enqueue", "text": "/ep14", "expected_enqueued": true, "expected_task": ["ep", "14", null] },
+        { "action": "enqueue", "text": "/ep15", "expected_enqueued": true, "expected_task": ["ep", "15", null] },
+        { "action": "enqueue", "text": "/ep16", "expected_enqueued": true, "expected_task": ["ep", "16", null] },
+        { "action": "enqueue", "text": "/ep17", "expected_enqueued": true, "expected_task": ["ep", "17", null] },
+        { "action": "enqueue", "text": "/ep18", "expected_enqueued": true, "expected_task": ["ep", "18", null] },
+        { "action": "enqueue", "text": "/ep19", "expected_enqueued": true, "expected_task": ["ep", "19", null] },
+        { "action": "enqueue", "text": "/ep20", "expected_enqueued": true, "expected_task": ["ep", "20", null] },
+        { "action": "enqueue", "text": "/ep1", "expected_enqueued": false, "expected_task": null },
+        { "action": "enqueue", "text": "/ep21", "expected_enqueued": true, "expected_task": ["ep", "21", null] },
+        { "action": "enqueue", "text": "/ep1", "expected_enqueued": true, "expected_task": ["ep", "1", null] }
+      ]
+    }
+  ]
+}

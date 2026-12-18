@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili playurl / pgc playurl validation and pick_streams_from_result (DASH dual naming & durl fallback)",
+  "validate_playurl_cases": [
+    {
+      "name": "playurl_valid_dash",
+      "note": "Valid code=0 with non-empty data succeeds",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "cid": 10001,
+        "response": {
+          "code": 0,
+          "data": {
+            "quality": 120,
+            "dash": {
+              "video": [{ "id": 120, "bandwidth": 5000000, "codecid": 7, "codecs": "avc1", "baseUrl": "https://cdn.example/v.m4s" }],
+              "audio": [{ "id": 30280, "bandwidth": 192000, "codecs": "mp4a", "baseUrl": "https://cdn.example/a.m4s" }]
+            }
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "error_contains": null
+      }
+    },
+    {
+      "name": "playurl_empty_data_dict_error",
+      "note": "Empty data {} is falsy and raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "cid": 10001,
+        "response": {
+          "code": 0,
+          "data": {}
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "playurl data 为空"
+      }
+    },
+    {
+      "name": "playurl_null_data_error",
+      "note": "Null data raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "cid": 10001,
+        "response": {
+          "code": 0,
+          "data": null
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "playurl data 为空"
+      }
+    },
+    {
+      "name": "playurl_nonzero_code_error",
+      "note": "Non-zero code raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "cid": 10001,
+        "response": {
+          "code": -404,
+          "message": "啥都木有"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "playurl 失败"
+      }
+    },
+    {
+      "name": "playurl_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "bvid": "BV1xx411c7mD",
+        "cid": 10001,
+        "response": {
+          "data": { "dash": {} }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "playurl 失败"
+      }
+    }
+  ],
+  "validate_pgc_cases": [
+    {
+      "name": "pgc_free_account_durl",
+      "note": "Free account PGC returns progressive durl (e.g. 480P)",
+      "input": {
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "response": {
+          "code": 0,
+          "result": {
+            "quality": 32,
+            "durl": [
+              { "order": 1, "url": "https://cdn.example/pgc_480p.mp4", "backup_url": ["https://bak.example/pgc_480p.mp4"] }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "error_contains": null
+      }
+    },
+    {
+      "name": "pgc_vip_dash",
+      "note": "VIP account PGC returns DASH separated streams",
+      "input": {
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "response": {
+          "code": 0,
+          "result": {
+            "quality": 120,
+            "dash": {
+              "video": [{ "id": 120, "bandwidth": 8000000, "codecid": 12, "codecs": "hev1", "base_url": "https://cdn.example/pgc_4k.m4s" }],
+              "audio": [{ "id": 30280, "bandwidth": 320000, "codecs": "mp4a.40.2", "base_url": "https://cdn.example/pgc_audio.m4s" }]
+            }
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "error_contains": null
+      }
+    },
+    {
+      "name": "pgc_empty_dash_and_durl_error",
+      "note": "Both dash={} and durl=[] empty raises RuntimeError with result.message",
+      "input": {
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "response": {
+          "code": 0,
+          "result": {
+            "dash": {},
+            "durl": [],
+            "message": "地区不支持"
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "地区不支持"
+      }
+    },
+    {
+      "name": "pgc_nonzero_code_error",
+      "note": "Non-zero code raises RuntimeError",
+      "input": {
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "response": {
+          "code": -10403,
+          "message": "大会员专享"
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "番剧 playurl 失败"
+      }
+    },
+    {
+      "name": "pgc_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "response": {
+          "result": { "durl": [{ "url": "https://cdn.example/v.mp4" }] }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "番剧 playurl 失败"
+      }
+    }
+  ],
+  "pick_from_result_cases": [
+    {
+      "name": "dash_dual_naming_camel_and_snake",
+      "note": "Supports base_url/backup_url and baseUrl/backupUrl; empty backupUrl=[] falls back to backup_url",
+      "input": {
+        "dash": {
+          "video": [
+            { "id": 120, "bandwidth": 9000000, "codecid": 7, "codecs": "avc1.640033", "baseUrl": "", "backupUrl": [], "backup_url": ["https://cdn.example/v_snake.m4s"] }
+          ],
+          "audio": [
+            { "id": 30280, "bandwidth": 320000, "codecs": "mp4a.40.2", "base_url": "", "backupUrl": ["https://cdn.example/a_camel.m4s"] }
+          ],
+          "flac": { "audio": null }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/v_snake.m4s",
+        "audio_url": "https://cdn.example/a_camel.m4s",
+        "vdesc": "AVC/H.264 id=120 avc1.640033",
+        "adesc": "普通音频 id=30280 mp4a.40.2",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "empty_dash_falls_back_to_durl",
+      "note": "dash={} is falsy and falls back to durl",
+      "input": {
+        "quality": 80,
+        "dash": {},
+        "durl": [
+          { "url": "https://cdn.example/fallback_1080p.mp4" }
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/fallback_1080p.mp4",
+        "audio_url": null,
+        "vdesc": "1080P",
+        "adesc": "内置音轨(渐进式)",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "durl_backup_url_and_pgc_480p",
+      "note": "Empty durl.url falls back to backup_url[0]; quality 32 maps to 480P",
+      "input": {
+        "quality": 32,
+        "durl": [
+          { "url": "", "backup_url": ["https://cdn.example/pgc_480p_bak.mp4"] }
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/pgc_480p_bak.mp4",
+        "audio_url": null,
+        "vdesc": "480P",
+        "adesc": "内置音轨(渐进式)",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "durl_quality_126_and_unknown",
+      "note": "quality 126 maps to 4K",
+      "input": {
+        "quality": 126,
+        "durl": [{ "url": "https://cdn.example/4k.mp4" }]
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/4k.mp4",
+        "audio_url": null,
+        "vdesc": "4K",
+        "adesc": "内置音轨(渐进式)",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "durl_quality_unknown_qn",
+      "note": "Unmapped quality formats as qn<q>",
+      "input": {
+        "quality": 125,
+        "durl": [{ "url": "https://cdn.example/hdr.mp4" }]
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/hdr.mp4",
+        "audio_url": null,
+        "vdesc": "qn125",
+        "adesc": "内置音轨(渐进式)",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "pgc_vip_dash_picked",
+      "note": "PGC VIP result with non-empty dash routes to pick_dolby_streams",
+      "input": {
+        "quality": 120,
+        "dash": {
+          "video": [{ "id": 120, "bandwidth": 8000000, "codecid": 12, "codecs": "hev1.1.6.L150", "base_url": "https://cdn.example/pgc_4k.m4s" }],
+          "audio": [{ "id": 30280, "bandwidth": 320000, "codecs": "mp4a.40.2", "base_url": "https://cdn.example/pgc_audio.m4s" }]
+        }
+      },
+      "expected": {
+        "ok": true,
+        "video_url": "https://cdn.example/pgc_4k.m4s",
+        "audio_url": "https://cdn.example/pgc_audio.m4s",
+        "vdesc": "HEVC/H.265 id=120 hev1.1.6.L150",
+        "adesc": "普通音频 id=30280 mp4a.40.2",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "both_dash_and_durl_empty_error",
+      "note": "Empty dash and empty durl raises RuntimeError",
+      "input": {
+        "dash": {},
+        "durl": []
+      },
+      "expected": {
+        "ok": false,
+        "video_url": null,
+        "audio_url": null,
+        "vdesc": null,
+        "adesc": null,
+        "error_contains": "playurl 无可用流"
+      }
+    }
+  ]
+}

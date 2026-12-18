@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "Bilibili /pgc/view/web/season parsing for resolve_episode, resolve_ss, and fetch_episode_list('ep'|'ss')",
+  "resolve_ep_cases": [
+    {
+      "name": "ep_long_title",
+      "note": "Matches ep_id and prefers long_title",
+      "input": {
+        "ep_id": 101,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番名A",
+            "episodes": [
+              { "id": 101, "bvid": "BV1ep0000001", "cid": 20001, "long_title": "第一话 序章", "share_copy": "分享1", "title": "1" },
+              { "id": 102, "bvid": "BV1ep0000002", "cid": 20002, "long_title": "", "share_copy": "分享2", "title": "2" },
+              { "id": 103, "bvid": "BV1ep0000003", "cid": 20003, "title": "3" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ep0000001",
+        "cid": 20001,
+        "title": "番名A - 第一话 序章",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ep_share_copy_fallback",
+      "note": "Empty long_title falls back to share_copy",
+      "input": {
+        "ep_id": 102,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番名A",
+            "episodes": [
+              { "id": 101, "bvid": "BV1ep0000001", "cid": 20001, "long_title": "第一话 序章", "share_copy": "分享1", "title": "1" },
+              { "id": 102, "bvid": "BV1ep0000002", "cid": 20002, "long_title": "", "share_copy": "分享2", "title": "2" },
+              { "id": 103, "bvid": "BV1ep0000003", "cid": 20003, "title": "3" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ep0000002",
+        "cid": 20002,
+        "title": "番名A - 分享2",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ep_title_num_fallback",
+      "note": "Missing long_title and share_copy falls back to 第<title>集",
+      "input": {
+        "ep_id": 103,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番名A",
+            "episodes": [
+              { "id": 103, "bvid": "BV1ep0000003", "cid": 20003, "title": "3" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ep0000003",
+        "cid": 20003,
+        "title": "番名A - 第3集",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ep_fallback_result_title",
+      "note": "Uses result.title when season_title is empty",
+      "input": {
+        "ep_id": 104,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "",
+            "title": "替代番名",
+            "episodes": [
+              { "id": 104, "bvid": "BV1ep0000004", "cid": 20004, "long_title": "特别篇" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ep0000004",
+        "cid": 20004,
+        "title": "替代番名 - 特别篇",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ep_empty_season_title",
+      "note": "Omits prefix when both season_title and title are empty",
+      "input": {
+        "ep_id": 105,
+        "response": {
+          "code": 0,
+          "result": {
+            "episodes": [
+              { "id": 105, "bvid": "BV1ep0000005", "cid": 20005, "long_title": "剧场版正片" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ep0000005",
+        "cid": 20005,
+        "title": "剧场版正片",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ep_not_found_error",
+      "note": "Missing ep_id in episodes list raises RuntimeError",
+      "input": {
+        "ep_id": 999,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番名A",
+            "episodes": [
+              { "id": 101, "bvid": "BV1ep0000001", "cid": 20001, "long_title": "第一话" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "未找到 EP 999"
+      }
+    },
+    {
+      "name": "ep_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "ep_id": 101,
+        "response": {
+          "result": {
+            "season_title": "番名A",
+            "episodes": []
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取番剧信息失败"
+      }
+    }
+  ],
+  "resolve_ss_cases": [
+    {
+      "name": "ss_first_episode",
+      "note": "Picks episodes[0] with season_title",
+      "input": {
+        "ss_id": 28747,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番剧合集B",
+            "episodes": [
+              { "id": 201, "bvid": "BV1ss0000001", "cid": 30001, "long_title": "开幕", "title": "1" },
+              { "id": 202, "bvid": "BV1ss0000002", "cid": 30002, "long_title": "第二集", "title": "2" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ss0000001",
+        "cid": 30001,
+        "title": "番剧合集B - 开幕",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ss_empty_season_title_python_quirk",
+      "note": "Python resolve_ss formats '{season_title} - {ep_t}' unconditionally even when season_title is empty",
+      "input": {
+        "ss_id": 28748,
+        "response": {
+          "code": 0,
+          "result": {
+            "episodes": [
+              { "id": 201, "bvid": "BV1ss0000001", "cid": 30001, "long_title": "开幕" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "bvid": "BV1ss0000001",
+        "cid": 30001,
+        "title": " - 开幕",
+        "error_contains": null
+      }
+    },
+    {
+      "name": "ss_empty_episodes_error",
+      "note": "Empty episodes list raises RuntimeError",
+      "input": {
+        "ss_id": 28747,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "空合集",
+            "episodes": []
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "该合集下没有剧集"
+      }
+    },
+    {
+      "name": "ss_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "ss_id": 28747,
+        "response": {
+          "result": { "episodes": [] }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "bvid": null,
+        "cid": null,
+        "title": null,
+        "error_contains": "获取番剧合集失败"
+      }
+    }
+  ],
+  "episode_list_cases": [
+    {
+      "name": "season_ep_full_list",
+      "note": "fetch_episode_list('ep', ...) builds full ordered episode list",
+      "input": {
+        "source_type": "ep",
+        "source_id": 102,
+        "response": {
+          "code": 0,
+          "result": {
+            "season_title": "番名A",
+            "episodes": [
+              { "id": 101, "bvid": "BV1ep0000001", "cid": 20001, "long_title": "第一话" },
+              { "id": 102, "bvid": "BV1ep0000002", "cid": 20002, "share_copy": "分享2" },
+              { "id": 103, "bvid": "BV1ep0000003", "cid": 20003, "title": "3" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "episodes": [
+          { "bvid": "BV1ep0000001", "cid": 20001, "title": "番名A - 第一话" },
+          { "bvid": "BV1ep0000002", "cid": 20002, "title": "番名A - 分享2" },
+          { "bvid": "BV1ep0000003", "cid": 20003, "title": "番名A - 第3集" }
+        ],
+        "error_contains": null
+      }
+    },
+    {
+      "name": "season_ss_full_list",
+      "note": "fetch_episode_list('ss', ...) omits prefix when season_title empty",
+      "input": {
+        "source_type": "ss",
+        "source_id": 28747,
+        "response": {
+          "code": 0,
+          "result": {
+            "episodes": [
+              { "id": 201, "bvid": "BV1ss0000001", "cid": 30001, "long_title": "正片" }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "episodes": [
+          { "bvid": "BV1ss0000001", "cid": 30001, "title": "正片" }
+        ],
+        "error_contains": null
+      }
+    },
+    {
+      "name": "season_list_missing_code_error",
+      "note": "Missing code raises RuntimeError",
+      "input": {
+        "source_type": "ep",
+        "source_id": 101,
+        "response": {
+          "result": { "episodes": [] }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "episodes": null,
+        "error_contains": "获取番剧信息失败"
+      }
+    }
+  ]
+}
