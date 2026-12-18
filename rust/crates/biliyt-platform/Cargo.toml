@@ -1,0 +1,8 @@
+[package]
+name = "biliyt-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+biliyt-core = { path = "../biliyt-core" }
