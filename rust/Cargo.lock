@@ -59,6 +59,7 @@ name = "biliyt-platform"
 version = "0.1.0"
 dependencies = [
  "biliyt-core",
+ "serde_json",
 ]
 
 [[package]]
