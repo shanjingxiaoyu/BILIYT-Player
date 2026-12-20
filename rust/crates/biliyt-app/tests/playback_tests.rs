@@ -1,0 +1,1021 @@
+//! `RealPlaybackEngine` 离线端到端集成测试（仅 Unix 生效：使用假 shell 脚本充当 mpv / yt-dlp）。
+//!
+//! 全程零外网、零真 mpv、零真扫码：通过 loopback HTTP 服务器、假脚本与假平台 trait 对象验证全链路。
+
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use biliyt_app::dev_log::DevLogger;
+use biliyt_app::engine::{EngineEvent, PlaybackEngine};
+use biliyt_app::platform_bundle::PlatformBundle;
+use biliyt_app::playback::{PlaybackConfig, RealPlaybackEngine};
+use biliyt_cli::probe::ProbeReport;
+use biliyt_core::link::{LinkKind, MatchedLink};
+use biliyt_core::yt::DeviceProfile;
+use biliyt_platform::{
+    Clock, CoordinatorTimeouts, MediaPause, MpvCommand, MpvEventRead, MpvEventStream, MpvIpc,
+    PlatformResult, ProcessGuard, ProcessInfo, Sessdata, SystemProxy,
+};
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "biliyt-app-playback-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rust_config_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("config")
+}
+
+fn write_executable(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+fn write_fake_mpv(dir: &Path, argv_log: &Path, exit_code: i32, stderr_msg: &str) -> PathBuf {
+    let script_path = dir.join("fake-mpv.sh");
+    let body = format!(
+        "#!/bin/sh\n\
+         : > '{log}'\n\
+         for arg in \"$@\"; do\n\
+           printf '%s\\n' \"$arg\" >> '{log}'\n\
+         done\n\
+         {msg}\
+         exit {code}\n",
+        log = argv_log.display(),
+        msg = if stderr_msg.is_empty() {
+            String::new()
+        } else {
+            format!("printf '%s\\n' '{stderr_msg}' >&2\n")
+        },
+        code = exit_code,
+    );
+    write_executable(&script_path, &body);
+    script_path
+}
+
+fn read_argv_when_ready(log: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(text) = fs::read_to_string(log) {
+            let lines: Vec<String> = text.lines().map(String::from).collect();
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fake mpv argv log: {}",
+            log.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn collect_events_until(
+    rx: &Receiver<EngineEvent>,
+    timeout: Duration,
+    mut pred: impl FnMut(&[EngineEvent]) -> bool,
+) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        if pred(&events) {
+            return events;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    events
+}
+
+fn assert_no_redline_args(argv: &[String], forbid_log_file: bool) {
+    for arg in argv {
+        assert!(
+            !arg.contains("cookies-file") && !arg.contains("--cookies="),
+            "红线违规：出现 cookies 参数: {arg}"
+        );
+        if forbid_log_file {
+            assert!(
+                arg != "--log-file" && !arg.starts_with("--log-file="),
+                "红线违规：静默态出现 --log-file: {arg}"
+            );
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MockResponse {
+    status: u16,
+    reason: &'static str,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl MockResponse {
+    fn json(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.into(),
+        }
+    }
+}
+
+struct LoopbackServer {
+    base_url: String,
+    handle: Option<thread::JoinHandle<()>>,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl LoopbackServer {
+    fn spawn(handler: impl Fn(&str) -> MockResponse + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let paths_c = Arc::clone(&paths);
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let raw = read_http_head(&mut stream);
+                if raw.is_empty() {
+                    continue;
+                }
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/__stop__" {
+                    let _ = write_response(&mut stream, MockResponse::json("{}"));
+                    break;
+                }
+                paths_c.lock().unwrap().push(path.clone());
+                let resp = handler(&path);
+                let _ = write_response(&mut stream, resp);
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            handle: Some(handle),
+            paths,
+        }
+    }
+
+    fn recorded_paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        let host_port = self.base_url.trim_start_matches("http://");
+        if let Ok(mut s) = TcpStream::connect(host_port) {
+            let _ = write!(
+                s,
+                "GET /__stop__ HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+            );
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_head(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn write_response(stream: &mut TcpStream, resp: MockResponse) -> std::io::Result<()> {
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.status,
+        resp.reason,
+        resp.body.len()
+    );
+    for (k, v) in resp.headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    stream.write_all(out.as_bytes())?;
+    stream.write_all(resp.body.as_bytes())?;
+    stream.flush()
+}
+
+fn fixed_probe_report() -> ProbeReport {
+    ProbeReport {
+        profile: DeviceProfile::from_hardware(1920, 1080, 60, Vec::new()),
+        display_source: "mock".to_string(),
+        gpu_source: "mock".to_string(),
+        notes: Vec::new(),
+    }
+}
+
+// ============================================================================
+// 假平台后端（MpvIpc / ProcessGuard / MediaPause / SystemProxy / Clock）
+// ============================================================================
+
+struct InstantClock {
+    now_ms: AtomicUsize,
+}
+
+impl InstantClock {
+    fn new() -> Self {
+        Self {
+            now_ms: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Clock for InstantClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.now_ms.load(Ordering::Relaxed) as u64)
+    }
+
+    fn sleep(&self, dur: Duration) {
+        self.now_ms
+            .fetch_add(dur.as_millis() as usize, Ordering::Relaxed);
+    }
+}
+
+fn fast_timeouts() -> CoordinatorTimeouts {
+    CoordinatorTimeouts {
+        quit_wait_pipe_gone: Duration::from_millis(50),
+        pipe_gone_poll_interval: Duration::from_millis(10),
+        force_kill_wait_pipe_gone: Duration::from_millis(50),
+        tracked_terminate_wait: Duration::from_millis(50),
+        tracked_wait_pipe_gone: Duration::from_millis(50),
+        pipe_ready_timeout: Duration::from_millis(50),
+        pipe_ready_poll_interval: Duration::from_millis(10),
+        audio_add_delay: Duration::from_millis(10),
+        ipc_reconnect_interval: Duration::from_millis(20),
+        ipc_probe_timeout: Duration::from_millis(20),
+        ipc_send_timeout: Duration::from_millis(20),
+        ipc_connect_timeout: Duration::from_millis(20),
+    }
+}
+
+struct FakeEventStream;
+
+impl MpvEventStream for FakeEventStream {
+    fn send_command(&mut self, _cmd: &MpvCommand) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn read_event(&mut self) -> PlatformResult<MpvEventRead> {
+        thread::sleep(Duration::from_millis(20));
+        Ok(MpvEventRead::Timeout)
+    }
+}
+
+struct FakeMpvIpc {
+    endpoint: String,
+    probe_result: AtomicBool,
+    probe_calls: AtomicUsize,
+    commands: Mutex<Vec<MpvCommand>>,
+}
+
+impl FakeMpvIpc {
+    fn new(endpoint: &str, ready: bool) -> Self {
+        Self {
+            endpoint: endpoint.to_string(),
+            probe_result: AtomicBool::new(ready),
+            probe_calls: AtomicUsize::new(0),
+            commands: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl MpvIpc for FakeMpvIpc {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn probe_endpoint(&self, _timeout: Duration) -> PlatformResult<bool> {
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(self.probe_result.load(Ordering::Acquire))
+    }
+
+    fn send_command(&self, cmd: &MpvCommand, _timeout: Duration) -> PlatformResult<()> {
+        self.commands.lock().unwrap().push(cmd.clone());
+        Ok(())
+    }
+
+    fn connect_events(&self, _timeout: Duration) -> PlatformResult<Box<dyn MpvEventStream>> {
+        Ok(Box::new(FakeEventStream))
+    }
+}
+
+struct FakeProcessGuard {
+    list_calls: AtomicUsize,
+}
+
+impl ProcessGuard for FakeProcessGuard {
+    fn path_case_sensitive(&self) -> bool {
+        true
+    }
+
+    fn list_candidate_processes(&self) -> PlatformResult<Vec<ProcessInfo>> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Vec::new())
+    }
+
+    fn terminate_pid(&self, _pid: u32) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn force_kill_pid(&self, _pid: u32) -> PlatformResult<()> {
+        Ok(())
+    }
+
+    fn is_pid_alive(&self, _pid: u32) -> PlatformResult<bool> {
+        Ok(false)
+    }
+}
+
+struct FakeMediaPause(AtomicBool);
+
+impl MediaPause for FakeMediaPause {
+    fn pause_browser_media(&self) -> bool {
+        self.0.store(true, Ordering::Release);
+        true
+    }
+}
+
+struct FakeSystemProxy(Option<String>);
+
+impl SystemProxy for FakeSystemProxy {
+    fn raw_system_proxy(&self) -> PlatformResult<Option<String>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn spawn_bili_mock_server() -> LoopbackServer {
+    LoopbackServer::spawn(|path| {
+        if path.starts_with("/x/web-interface/nav") {
+            MockResponse::json(
+                r#"{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#,
+            )
+        } else if path.starts_with("/x/web-interface/view") {
+            MockResponse::json(
+                r#"{"code":0,"data":{"title":"测试合集","pages":[{"page":1,"cid":101,"part":"第一P"},{"page":2,"cid":202,"part":"第二P"}]}}"#,
+            )
+        } else if path.starts_with("/x/player/wbi/playurl") {
+            MockResponse::json(
+                r#"{"code":0,"data":{"dash":{"video":[{"id":80,"bandwidth":5000000,"codecid":7,"codecs":"avc1","baseUrl":"https://cdn.local/bv_v.m4s"}],"audio":[{"id":30280,"bandwidth":192000,"codecs":"mp4a.40.2","baseUrl":"https://cdn.local/bv_a.m4s"}]}}}"#,
+            )
+        } else if path.starts_with("/pgc/view/web/season") {
+            MockResponse::json(
+                r#"{"code":0,"result":{"season_title":"测试番剧","episodes":[{"id":123456,"bvid":"BV1xx411c7mD","cid":303,"title":"1","long_title":"第一话"}]}}"#,
+            )
+        } else if path.starts_with("/pgc/review/user") {
+            MockResponse::json(
+                r#"{"code":0,"result":{"media":{"title":"测试电影","new_ep":{"id":999}}}}"#,
+            )
+        } else if path.starts_with("/pgc/player/web/playurl") {
+            MockResponse::json(
+                r#"{"code":0,"result":{"dash":{"video":[{"id":112,"bandwidth":6000000,"codecid":12,"codecs":"hev1","baseUrl":"https://cdn.local/pgc_v.m4s"}],"audio":[{"id":30280,"bandwidth":192000,"codecs":"mp4a.40.2","baseUrl":"https://cdn.local/pgc_a.m4s"}]}}}"#,
+            )
+        } else {
+            MockResponse {
+                status: 404,
+                reason: "Not Found",
+                headers: vec![],
+                body: "{}".into(),
+            }
+        }
+    })
+}
+
+fn make_base_config(
+    tmp: &TempDir,
+    bundle: PlatformBundle,
+    fake_mpv: &Path,
+    logger: DevLogger,
+) -> PlaybackConfig {
+    let mut cfg = PlaybackConfig::production(bundle, logger);
+    cfg.mpv_path = Some(fake_mpv.to_path_buf());
+    cfg.source_config_dir = Some(rust_config_dir());
+    cfg.runtime_config_dir_override = Some(tmp.path().join("runtime-cfg"));
+    cfg.clock = Arc::new(InstantClock::new());
+    cfg.timeouts = fast_timeouts();
+    cfg.no_proxy = true;
+    cfg.probe_override = Some(fixed_probe_report());
+    cfg
+}
+
+#[test]
+fn bili_bv_full_flow_redlines_history_and_missing_backend_skip_once() {
+    let tmp = TempDir::new("bv");
+    let argv_log = tmp.path().join("mpv_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
+    let srv = spawn_bili_mock_server();
+    let fake_sess = "FAKE%2CGUI%2CSESS%2C0001";
+
+    let mut cfg = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg.bili_api_base = Some(srv.base_url.clone());
+    cfg.initial_sessdata = Sessdata::new(fake_sess);
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(2),
+        },
+        &tx,
+    );
+
+    let argv = read_argv_when_ready(&argv_log);
+    assert_no_redline_args(&argv, true);
+    assert_eq!(argv[0], "https://cdn.local/bv_v.m4s");
+    assert!(argv.contains(&"--audio-file=https://cdn.local/bv_a.m4s".to_string()));
+    assert!(argv.iter().any(|a| a.starts_with(&format!(
+        "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA={fake_sess}"
+    ))));
+
+    let events = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
+    });
+    let hist = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::History(h) => Some(h),
+            _ => None,
+        })
+        .expect("missing history event");
+    assert_eq!(hist.platform, "B站");
+    assert_eq!(hist.vid, "BV1xx411c7mD_p2");
+    assert_eq!(hist.title, "测试合集 - P2 第二P");
+    // 日志不泄露 SESSDATA，且明确说明跳过清退
+    let logs: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Log(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(logs.iter().all(|l| !l.contains(fake_sess)));
+    assert_eq!(
+        logs.iter()
+            .filter(|l| l.contains("已跳过旧 mpv 清退"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|l| l.contains("跳过剧集列表拉取"))
+            .count(),
+        1
+    );
+
+    // 第二次播放不重复刷「已跳过旧 mpv 清退」且复用 WBI 缓存（/nav 仅一次）
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let events2 = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
+    });
+    let skip_count2 = events2
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::Log(s) if s.contains("已跳过旧 mpv 清退")))
+        .count();
+    assert_eq!(skip_count2, 0);
+    let nav_count = srv
+        .recorded_paths()
+        .iter()
+        .filter(|p| p.starts_with("/x/web-interface/nav"))
+        .count();
+    assert_eq!(nav_count, 1);
+
+    // update_sessdata 后 WBI 缓存失效
+    engine.update_sessdata(&Sessdata::new("NEW_FAKE_TOKEN"));
+    assert!(!engine.has_cached_wbi_keys());
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let nav_count2 = srv
+        .recorded_paths()
+        .iter()
+        .filter(|p| p.starts_with("/x/web-interface/nav"))
+        .count();
+    assert_eq!(nav_count2, 2);
+}
+
+#[test]
+fn bili_unlogged_and_api_auth_error_emit_clear_messages() {
+    let tmp = TempDir::new("bili-auth");
+    let argv_log = tmp.path().join("mpv_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
+
+    // 1) 未登录（空 Sessdata）：不崩、不调 mpv、明说未登录
+    let cfg = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let evs = collect_events_until(&rx, Duration::from_secs(1), |e| !e.is_empty());
+    assert!(evs.iter().any(
+        |e| matches!(e, EngineEvent::Log(s) if s.contains("未登录") && s.contains("重新登录"))
+    ));
+    assert!(!argv_log.exists());
+
+    // 2) /nav 返回 -101（SESSDATA 无效）：明说无效/过期提示重新登录
+    let srv_bad =
+        LoopbackServer::spawn(|_| MockResponse::json(r#"{"code":-101,"message":"账号未登录"}"#));
+    let mut cfg2 = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg2.bili_api_base = Some(srv_bad.base_url.clone());
+    cfg2.initial_sessdata = Sessdata::new("EXPIRED_FAKE_TOKEN");
+    let mut engine2 = RealPlaybackEngine::new(cfg2, || {});
+    engine2.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let evs2 = collect_events_until(&rx, Duration::from_secs(1), |e| {
+        e.iter()
+            .any(|x| matches!(x, EngineEvent::Log(s) if s.contains("无效") || s.contains("过期")))
+    });
+    assert!(evs2
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("重新登录"))));
+}
+
+#[test]
+fn bangumi_ep_uses_pgc_api_and_dev_logger_controls_log_file() {
+    let tmp = TempDir::new("pgc");
+    let argv_log = tmp.path().join("mpv_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
+    let srv = spawn_bili_mock_server();
+
+    // 开启开发日志时，MpvLaunch.log_file 透传 --log-file=
+    let log_dir = tmp.path().join("dev-logs");
+    let dev_logger = DevLogger::with_policy(Some(log_dir.clone()), false, Some("1".to_string()));
+    let mut cfg = make_base_config(&tmp, PlatformBundle::unavailable(), &fake_mpv, dev_logger);
+    cfg.bili_api_base = Some(srv.base_url.clone());
+    cfg.initial_sessdata = Sessdata::new("PGC_FAKE_SESS");
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Episode,
+            id: "123456".to_string(),
+            page: None,
+        },
+        &tx,
+    );
+
+    let argv = read_argv_when_ready(&argv_log);
+    assert_no_redline_args(&argv, false);
+    assert_eq!(argv[0], "https://cdn.local/pgc_v.m4s");
+    assert!(argv.contains(&"--audio-file=https://cdn.local/pgc_a.m4s".to_string()));
+    assert!(argv
+        .iter()
+        .any(|a| a.starts_with("--log-file=") && a.ends_with("mpv.log")));
+
+    let paths = srv.recorded_paths();
+    assert!(paths
+        .iter()
+        .any(|p| p.starts_with("/pgc/player/web/playurl")));
+    assert!(!paths.iter().any(|p| p.starts_with("/x/player/wbi/playurl")));
+
+    let events = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
+    });
+    assert!(events.iter().any(
+        |e| matches!(e, EngineEvent::History(h) if h.platform == "番剧" && h.vid == "ep123456")
+    ));
+}
+
+#[test]
+fn youtube_direct_throttle_cache_reuse_and_botcheck_fallback() {
+    let tmp = TempDir::new("yt");
+    let argv_log = tmp.path().join("yt_argv.txt");
+    let ytdlp_calls_log = tmp.path().join("ytdlp_calls.log");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
+
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let probe_hits_c = Arc::clone(&probe_hits);
+    let cdn = LoopbackServer::spawn(move |path| {
+        if path.starts_with("/throttled/") {
+            probe_hits_c.fetch_add(1, Ordering::Relaxed);
+            MockResponse {
+                status: 403,
+                reason: "Forbidden",
+                headers: vec![],
+                body: "blocked".into(),
+            }
+        } else {
+            MockResponse {
+                status: 206,
+                reason: "Partial Content",
+                headers: vec![("Content-Range".into(), "bytes 0-0/10485760".into())],
+                body: "x".into(),
+            }
+        }
+    });
+
+    // 1) 直链 206 不限流
+    let ytdlp_ok = tmp.path().join("yt-dlp-ok.sh");
+    let ok_json = format!(
+        r#"{{"title":"YT Direct OK","http_headers":{{"User-Agent":"MockUA/1.0","Accept":"*/*"}},"formats":[{{"format_id":"299","url":"{base}/ok/v.mp4","protocol":"https","vcodec":"avc1","acodec":"none","width":1920,"height":1080,"fps":60,"tbr":5000,"filesize":10485760}},{{"format_id":"251","url":"{base}/ok/a.webm","protocol":"https","vcodec":"none","acodec":"opus","abr":160}}]}}"#,
+        base = cdn.base_url
+    );
+    write_executable(
+        &ytdlp_ok,
+        &format!("#!/bin/sh\nprintf '%s\\n' '{ok_json}'\n"),
+    );
+
+    // 注入带密码的假系统代理，确认日志脱敏
+    let bundle_proxy = PlatformBundle {
+        system_proxy: Some(Arc::new(FakeSystemProxy(Some(
+            "http://alice:supersecret@127.0.0.1:7890".to_string(),
+        )))),
+        ..PlatformBundle::unavailable()
+    };
+    let mut cfg_ok = make_base_config(&tmp, bundle_proxy, &fake_mpv, DevLogger::disabled());
+    cfg_ok.ytdlp_path = Some(ytdlp_ok);
+    cfg_ok.no_proxy = false;
+    cfg_ok.get_env = Arc::new(|_| None);
+    let mut engine_ok = RealPlaybackEngine::new(cfg_ok, || {});
+    let (tx, rx) = mpsc::channel();
+    engine_ok.play(
+        &MatchedLink {
+            kind: LinkKind::Youtube,
+            id: "dQw4w9WgXcQ".to_string(),
+            page: None,
+        },
+        &tx,
+    );
+    let argv_ok = read_argv_when_ready(&argv_log);
+    assert_no_redline_args(&argv_ok, true);
+    assert_eq!(argv_ok[0], format!("{}/ok/v.mp4", cdn.base_url));
+    assert!(argv_ok.contains(&format!("--audio-file={}/ok/a.webm", cdn.base_url)));
+    let ok_events = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
+    });
+    assert!(ok_events
+        .iter()
+        .all(|e| !matches!(e, EngineEvent::Log(s) if s.contains("supersecret"))));
+    assert!(ok_events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("http://***@127.0.0.1:7890"))));
+
+    // 2) 会话级限流缓存复用：第 1 次 403 → 重调 android；第 2 次直接 android 且不再发 403 探测
+    let argv_log_th1 = tmp.path().join("yt_th1_argv.txt");
+    let fake_mpv_th1 = write_fake_mpv(tmp.path(), &argv_log_th1, 0, "");
+    let ytdlp_throttle = tmp.path().join("yt-dlp-throttle.sh");
+    let first_json = format!(
+        r#"{{"title":"YT First","formats":[{{"format_id":"299","url":"{base}/throttled/v.mp4","protocol":"https","vcodec":"avc1","acodec":"none","width":1920,"height":1080,"fps":30,"tbr":4000,"filesize":10485760}},{{"format_id":"140","url":"{base}/throttled/a.m4a","protocol":"https","vcodec":"none","acodec":"mp4a.40.2","abr":128}}]}}"#,
+        base = cdn.base_url
+    );
+    let android_json = format!(
+        r#"{{"title":"YT Android","formats":[{{"format_id":"18","url":"{base}/ok/android.mp4","protocol":"https","vcodec":"avc1","acodec":"mp4a.40.2","width":640,"height":360,"fps":30,"tbr":600}}]}}"#,
+        base = cdn.base_url
+    );
+    write_executable(
+        &ytdlp_throttle,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *player_client=android*)\n\
+                 printf 'android\\n' >> '{calls}'\n\
+                 printf '%s\\n' '{android}'\n\
+                 ;;\n\
+               *)\n\
+                 printf 'normal\\n' >> '{calls}'\n\
+                 printf '%s\\n' '{first}'\n\
+                 ;;\n\
+             esac\n",
+            calls = ytdlp_calls_log.display(),
+            android = android_json,
+            first = first_json,
+        ),
+    );
+    let fake_now = Arc::new(AtomicUsize::new(1000));
+    let fake_now_c = Arc::clone(&fake_now);
+    let mut cfg_th = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv_th1,
+        DevLogger::disabled(),
+    );
+    cfg_th.ytdlp_path = Some(ytdlp_throttle);
+    cfg_th.now_secs = Arc::new(move || fake_now_c.load(Ordering::Relaxed) as f64);
+    let mut engine_th = RealPlaybackEngine::new(cfg_th, || {});
+    let (tx_th, rx_th) = mpsc::channel();
+
+    // 第 1 次播放：normal → 403 探测 → android
+    engine_th.play(
+        &MatchedLink {
+            kind: LinkKind::Youtube,
+            id: "aaaaaaaaaaa".to_string(),
+            page: None,
+        },
+        &tx_th,
+    );
+    let argv_th1 = read_argv_when_ready(&argv_log_th1);
+    assert_eq!(argv_th1[0], format!("{}/ok/android.mp4", cdn.base_url));
+    assert_eq!(probe_hits.load(Ordering::Relaxed), 1);
+
+    // 等第一次假 mpv 退出并删掉日志，确保第二次读取的是新输出
+    let _ = collect_events_until(&rx_th, Duration::from_secs(2), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::History(h) if h.vid == "aaaaaaaaaaa"))
+    });
+    // 第 2 次播放（TTL 内）：直接命中缓存 android，不再走 normal 也不再发探测请求
+    fake_now.store(1060, Ordering::Relaxed);
+    let _ = fs::remove_file(&argv_log_th1);
+    engine_th.play(
+        &MatchedLink {
+            kind: LinkKind::Youtube,
+            id: "bbbbbbbbbbb".to_string(),
+            page: None,
+        },
+        &tx_th,
+    );
+    let argv_th2 = read_argv_when_ready(&argv_log_th1);
+    assert_eq!(argv_th2[0], format!("{}/ok/android.mp4", cdn.base_url));
+    assert_eq!(probe_hits.load(Ordering::Relaxed), 1);
+    let calls: Vec<String> = fs::read_to_string(&ytdlp_calls_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(calls, vec!["normal", "android", "android"]);
+
+    // 3) Bot-check 回退 ytdl_hook
+    let argv_log_bot = tmp.path().join("yt_bot_argv.txt");
+    let fake_mpv_bot = write_fake_mpv(tmp.path(), &argv_log_bot, 0, "");
+    let ytdlp_bot = tmp.path().join("yt-dlp-bot.sh");
+    write_executable(
+        &ytdlp_bot,
+        "#!/bin/sh\necho \"ERROR: Sign in to confirm you're not a bot\" >&2\nexit 1\n",
+    );
+    let mut cfg_bot = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv_bot,
+        DevLogger::disabled(),
+    );
+    cfg_bot.ytdlp_path = Some(ytdlp_bot);
+    let mut engine_bot = RealPlaybackEngine::new(cfg_bot, || {});
+    let (tx_bot, rx_bot) = mpsc::channel();
+    engine_bot.play(
+        &MatchedLink {
+            kind: LinkKind::Youtube,
+            id: "dQw4w9WgXcQ".to_string(),
+            page: None,
+        },
+        &tx_bot,
+    );
+    let argv_bot = read_argv_when_ready(&argv_log_bot);
+    assert_no_redline_args(&argv_bot, true);
+    assert_eq!(argv_bot[0], "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert!(argv_bot
+        .iter()
+        .any(|a| a.starts_with("--script-opts=ytdl_hook-ytdl_path=")));
+    let bot_events = collect_events_until(&rx_bot, Duration::from_secs(2), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("人机验证")))
+    });
+    assert!(bot_events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("人机验证"))));
+}
+
+#[test]
+fn early_exit_is_reported_to_gui_log() {
+    let tmp = TempDir::new("early-exit");
+    let argv_log = tmp.path().join("mpv_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 2, "ERROR: Cannot open stream");
+    let srv = spawn_bili_mock_server();
+
+    let mut cfg = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg.bili_api_base = Some(srv.base_url.clone());
+    cfg.initial_sessdata = Sessdata::new("FAKE_EARLY_EXIT");
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+
+    let events = collect_events_until(&rx, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("早期退出")))
+    });
+    assert!(events.iter().any(
+        |e| matches!(e, EngineEvent::Log(s) if s.contains("早期退出") && s.contains("Cannot open"))
+    ));
+}
+
+#[test]
+fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
+    let tmp = TempDir::new("episodes");
+    let argv_log = tmp.path().join("mpv_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
+    let srv = spawn_bili_mock_server();
+
+    let ipc = Arc::new(FakeMpvIpc::new("/tmp/fake-bili-ipc.sock", false));
+    let guard = Arc::new(FakeProcessGuard {
+        list_calls: AtomicUsize::new(0),
+    });
+    let media_pause = Arc::new(FakeMediaPause(AtomicBool::new(false)));
+
+    let bundle = PlatformBundle {
+        mpv_ipc: Some(ipc.clone()),
+        process_guard: Some(guard.clone()),
+        media_pause: Some(media_pause.clone()),
+        ..PlatformBundle::unavailable()
+    };
+
+    let ytdlp_ok = tmp.path().join("yt-dlp-ep.sh");
+    write_executable(
+        &ytdlp_ok,
+        "#!/bin/sh\necho '{\"title\":\"YT Clear\",\"formats\":[{\"format_id\":\"18\",\"url\":\"https://cdn.local/yt.mp4\",\"protocol\":\"https\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a.40.2\",\"width\":640,\"height\":360,\"fps\":30,\"tbr\":600}]}'\n",
+    );
+
+    let mut cfg = make_base_config(&tmp, bundle, &fake_mpv, DevLogger::disabled());
+    cfg.bili_api_base = Some(srv.base_url.clone());
+    cfg.ytdlp_path = Some(ytdlp_ok);
+    cfg.initial_sessdata = Sessdata::new("FAKE_EP_SESS");
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+
+    // 1) 播 BV（含 2 个分 P）：episode_snapshot len=2，且触发 media_pause 与管道未就绪警告
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(2),
+        },
+        &tx,
+    );
+    let snap_bv = engine
+        .episode_snapshot()
+        .expect("episode controller active");
+    assert_eq!(snap_bv.len, 2);
+    assert_eq!(snap_bv.index, 1);
+    assert!(media_pause.0.load(Ordering::Acquire));
+    assert!(ipc.probe_calls.load(Ordering::Relaxed) >= 2);
+    let evs = collect_events_until(&rx, Duration::from_secs(2), |e| {
+        e.iter()
+            .any(|x| matches!(x, EngineEvent::Log(s) if s.contains("没能建立")))
+    });
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("没能建立"))));
+
+    // 2) 播 MD：必须清空剧集状态（红线 20）
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Media,
+            id: "28229".to_string(),
+            page: None,
+        },
+        &tx,
+    );
+    let snap_md = engine.episode_snapshot().unwrap();
+    assert_eq!(snap_md.len, 0);
+    assert_eq!(snap_md.index, -1);
+    assert!(snap_md.gen > snap_bv.gen);
+
+    // 3) 再播 BV 设回剧集，然后播 YouTube：必须再次清空（红线 20）
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let snap_bv2 = engine.episode_snapshot().unwrap();
+    assert_eq!(snap_bv2.len, 2);
+
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Youtube,
+            id: "dQw4w9WgXcQ".to_string(),
+            page: None,
+        },
+        &tx,
+    );
+    let snap_yt = engine.episode_snapshot().unwrap();
+    assert_eq!(snap_yt.len, 0);
+    assert_eq!(snap_yt.index, -1);
+    assert!(snap_yt.gen > snap_bv2.gen);
+}

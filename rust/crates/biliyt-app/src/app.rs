@@ -1,0 +1,1025 @@
+//! egui 主窗口壳与平台/引擎/托盘/扫码接线（对齐 legacy 480×420 布局）。
+//!
+//! 线程规则（红线 12）：主线程只负责绘制 UI 与排空 channel；
+//! 所有后台线程（剪贴板监听、单实例热唤起、播放工作线程、扫码轮询）
+//! 只往 channel 投纯数据并调用 `ctx.request_repaint()`。
+//!
+//! 退出规则（红线 13）：关闭主程序只停止自己的监听句柄与工作线程，绝不杀 mpv。
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use biliyt_core::qr::QrTransport;
+use biliyt_platform::{
+    ActivationMessage, ClipboardWatch, ProtocolRegistrationStatus, Sessdata, SingleInstanceListener,
+};
+use eframe::egui::{
+    self, Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, ViewportBuilder,
+    ViewportCommand,
+};
+
+use crate::dev_log::DevLogger;
+use crate::engine::{EngineEvent, PlaybackEngine, PlaybackWorker};
+use crate::fonts;
+use crate::platform_bundle::{ClipboardStartResult, PlatformBundle};
+use crate::qr_dialog::{show_qr_modal, QrAction, QrDialogState, QrLoginMode, QrTimings};
+use crate::state::{current_local_hms_hm, AppState, MonitorStatus};
+use crate::tray_hook::{TrayCommand, TrayHook};
+use crate::version;
+
+/// 主窗口固定宽度（对齐 legacy 480×420）。
+pub const WINDOW_WIDTH: f32 = 480.0;
+
+/// 主窗口固定高度（对齐 legacy 480×420）。
+pub const WINDOW_HEIGHT: f32 = 420.0;
+
+/// 剪贴板后台轮询间隔（对齐 legacy 0.3s）。
+pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
+/// 延迟构造扫码网络传输对象的工厂（仅在用户触发扫码时调用，不在启动时触网）。
+pub type QrTransportFactory =
+    Arc<dyn Fn() -> Result<Box<dyn QrTransport + Send>, String> + Send + Sync>;
+
+/// 扫码成功后、落盘与热替换前的凭据验证器（在后台线程执行，严禁阻塞 UI）。
+/// 返回 `Ok(())` 才存盘并热更新引擎与切集上下文；返回 `Err(reason)` 保留原登录态。
+pub type SessdataVerifier = Arc<dyn Fn(&Sessdata) -> Result<(), String> + Send + Sync>;
+
+/// 启动时本地登录态检测决策（纯函数，可直接单元测试）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupLoginAction {
+    /// 已载入非空本地登录态。
+    LoggedIn,
+    /// 凭据存储在场且登录态为空：冷启动自动弹出 `ColdStart` 扫码模态窗。
+    PromptColdStartQr,
+    /// 凭据存储未接入（降级态）：不弹扫码窗，记录提示日志，避免一开窗就触网。
+    StoreUnavailable,
+    /// 凭据存储读取失败：不弹扫码窗，记录错误日志。
+    LoadError(String),
+}
+
+/// 纯判定函数：根据 `credential_store` 是否在场及读取结果决定冷启动扫码策略（R3）。
+pub fn decide_startup_login_action(
+    has_credential_store: bool,
+    load_result: Result<&Sessdata, &str>,
+) -> StartupLoginAction {
+    if !has_credential_store {
+        return StartupLoginAction::StoreUnavailable;
+    }
+    match load_result {
+        Ok(sd) if !sd.is_empty() => StartupLoginAction::LoggedIn,
+        Ok(_) => StartupLoginAction::PromptColdStartQr,
+        Err(err) => StartupLoginAction::LoadError(err.to_string()),
+    }
+}
+
+/// 后台 `SESSDATA` 验证任务的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessdataVerifyOutcome {
+    Verified(Sessdata),
+    Rejected(String),
+    Disconnected,
+}
+
+/// 后台登录态验证任务句柄（不持有任何 UI 状态，退出时直接丢弃 receiver 不阻塞）。
+pub struct SessdataVerifyTask {
+    rx: Option<Receiver<(Sessdata, Result<(), String>)>>,
+}
+
+impl SessdataVerifyTask {
+    /// 启动后台验证线程并立即返回（绝不阻塞主线程）。
+    pub fn spawn(
+        sessdata: Sessdata,
+        verifier: SessdataVerifier,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("biliyt-sessdata-verify".to_string())
+            .spawn(move || {
+                let res = verifier(&sessdata);
+                let _ = tx.send((sessdata, res));
+                wake();
+            })
+            .ok();
+        Self { rx: Some(rx) }
+    }
+
+    /// 非阻塞轮询验证结果。
+    pub fn poll(&mut self) -> Option<SessdataVerifyOutcome> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok((sd, Ok(()))) => {
+                self.rx = None;
+                Some(SessdataVerifyOutcome::Verified(sd))
+            }
+            Ok((_sd, Err(reason))) => {
+                self.rx = None;
+                Some(SessdataVerifyOutcome::Rejected(reason))
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                Some(SessdataVerifyOutcome::Disconnected)
+            }
+        }
+    }
+
+    /// 退出时放弃等待验证结果（不 join，绝不卡死退出）。
+    pub fn cancel(&mut self) {
+        self.rx = None;
+    }
+}
+
+/// 将后台验证结果应用到状态机、凭据存储与播放引擎（R4 核心契约，可无窗单测）。
+pub fn apply_verify_outcome(
+    outcome: SessdataVerifyOutcome,
+    state: &mut AppState,
+    bundle: &PlatformBundle,
+    worker: &PlaybackWorker,
+    mut log: impl FnMut(&str),
+) {
+    match outcome {
+        SessdataVerifyOutcome::Verified(sd) => {
+            state.set_logged_in(true);
+            if let Err(err) = bundle.save_sessdata(&sd) {
+                log(&format!("[!] 保存登录态失败：{err}"));
+            }
+            worker.update_sessdata(sd);
+            log("[+] 登录态验证通过，已保存并热更新。");
+        }
+        SessdataVerifyOutcome::Rejected(reason) => {
+            log(&format!(
+                "[!] 登录态验证失败，未保存且已保留原登录态：{reason}"
+            ));
+        }
+        SessdataVerifyOutcome::Disconnected => {
+            log("[!] 登录态验证线程意外结束，未保存且已保留原登录态。");
+        }
+    }
+}
+
+struct BoxedQrTransport(Box<dyn QrTransport + Send>);
+
+impl QrTransport for BoxedQrTransport {
+    fn generate(&mut self) -> Result<(String, String), String> {
+        self.0.generate()
+    }
+
+    fn poll(&mut self, qrcode_key: &str, cookie: &str) -> Result<(String, String), String> {
+        self.0.poll(qrcode_key, cookie)
+    }
+}
+
+/// 构造 `BiliYtApp` 所需的外部依赖与启动参数。
+pub struct AppConfig {
+    pub bundle: PlatformBundle,
+    pub engine: Box<dyn PlaybackEngine>,
+    pub initial_url: Option<String>,
+    pub activation_listener: Option<SingleInstanceListener>,
+    pub tray_hook: Option<TrayHook>,
+    pub qr_transport_factory: Option<QrTransportFactory>,
+    /// 扫码成功后在后台线程验证 `SESSDATA` 的验证器（`None` 时跳过远端验证并告警）。
+    pub sessdata_verifier: Option<SessdataVerifier>,
+    pub logger: DevLogger,
+    /// 为 `true` 时跳过自动启动监听/协议注册/代理检查（仅给 `examples/gui_demo.rs` 静态种子场景用）。
+    pub skip_auto_init: bool,
+}
+
+/// BiliYTPlayer 主窗口应用对象。
+pub struct BiliYtApp {
+    pub state: AppState,
+    pub qr_dialog: QrDialogState,
+    bundle: PlatformBundle,
+    worker: PlaybackWorker,
+    clipboard_watch: Option<ClipboardWatch>,
+    activation_listener: Option<SingleInstanceListener>,
+    tray_hook: Option<TrayHook>,
+    qr_transport_factory: Option<QrTransportFactory>,
+    sessdata_verifier: Option<SessdataVerifier>,
+    pending_verify: Option<SessdataVerifyTask>,
+    logger: DevLogger,
+    clock_origin: Instant,
+    shutdown_done: bool,
+    egui_ctx: egui::Context,
+}
+
+/// 构造固定 480×420、不可缩放、`Glow` 后端的 `eframe::NativeOptions`。
+pub fn default_native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title(version::WINDOW_TITLE)
+            .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+            .with_min_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+            .with_max_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+            .with_resizable(false)
+            .with_maximize_button(false),
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        ..Default::default()
+    }
+}
+
+impl BiliYtApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig) -> Self {
+        let egui_ctx = cc.egui_ctx.clone();
+        egui_ctx.set_visuals(build_light_visuals());
+
+        let font_result = fonts::install_system_cjk_fonts(&egui_ctx);
+
+        let wake_ctx = egui_ctx.clone();
+        let worker = PlaybackWorker::spawn(config.engine, move || {
+            wake_ctx.request_repaint();
+        });
+
+        let mut app = Self {
+            state: AppState::default(),
+            qr_dialog: QrDialogState::closed(),
+            bundle: config.bundle,
+            worker,
+            clipboard_watch: None,
+            activation_listener: config.activation_listener,
+            tray_hook: config.tray_hook,
+            qr_transport_factory: config.qr_transport_factory,
+            sessdata_verifier: config.sessdata_verifier,
+            pending_verify: None,
+            logger: config.logger,
+            clock_origin: Instant::now(),
+            shutdown_done: false,
+            egui_ctx,
+        };
+
+        if let Some(warning) = font_result.warning {
+            app.log_msg(&warning);
+        } else if let Some(name) = font_result.font_name {
+            app.log_msg(&format!("[+] 已加载系统中文字体：{name}"));
+        }
+
+        if !config.skip_auto_init {
+            app.init_runtime(config.initial_url);
+        }
+
+        app
+    }
+
+    fn init_runtime(&mut self, initial_url: Option<String>) {
+        let missing = self.bundle.missing_capabilities();
+        if !missing.is_empty() {
+            self.log_msg(&format!(
+                "[!] 尚未接入的平台能力：{}（当前以降级模式运行）",
+                missing.join("、")
+            ));
+        }
+
+        // 读取登录态并按 R3 决定是否冷启动自动弹出扫码窗口
+        let has_store = self.bundle.credential_store.is_some();
+        let load_res = self.bundle.load_sessdata();
+        let action = match &load_res {
+            Ok(sd) => decide_startup_login_action(has_store, Ok(sd)),
+            Err(err) => {
+                let msg = err.to_string();
+                decide_startup_login_action(has_store, Err(&msg))
+            }
+        };
+        match action {
+            StartupLoginAction::LoggedIn => {
+                if let Ok(sd) = load_res {
+                    self.state.set_logged_in(true);
+                    self.worker.update_sessdata(sd);
+                    self.log_msg("[+] 已载入本地登录态。");
+                }
+            }
+            StartupLoginAction::PromptColdStartQr => {
+                self.state.set_logged_in(false);
+                self.log_msg("[*] 未检测到本地登录态，正在打开冷启动扫码登录…");
+                self.start_qr_login(QrLoginMode::ColdStart);
+            }
+            StartupLoginAction::StoreUnavailable => {
+                self.state.set_logged_in(false);
+                self.log_msg("[*] 未接入凭据存储（降级模式），已跳过冷启动自动扫码。");
+            }
+            StartupLoginAction::LoadError(err) => {
+                self.state.set_logged_in(false);
+                self.log_msg(&format!("[!] 读取本地登录态失败: {err}"));
+            }
+        }
+
+        // 协议注册：失败只记日志，绝不阻断主窗口启动
+        if self.bundle.protocol_registrar.is_some() {
+            if let Ok(exe_path) = std::env::current_exe() {
+                match self.bundle.ensure_protocol_registered(&exe_path, false) {
+                    Ok(ProtocolRegistrationStatus::AlreadyCurrent) => {}
+                    Ok(ProtocolRegistrationStatus::Registered { .. }) => {
+                        self.log_msg("[+] 已更新 biliyt:// 协议注册。");
+                    }
+                    Ok(ProtocolRegistrationStatus::Skipped { reason }) => {
+                        self.log_msg(&format!("[*] 已跳过协议注册：{reason}"));
+                    }
+                    Err(err) => {
+                        self.log_msg(&format!("[!] biliyt:// 协议注册失败（不阻断启动）：{err}"));
+                    }
+                }
+            }
+        }
+
+        // 代理检查：将 PAC / SOCKS / 读取失败告警直接透给用户
+        if let Some(resolved) = self.bundle.resolve_proxy() {
+            for warn in resolved.warnings {
+                self.log_msg(&format!("[!] {warn}"));
+            }
+        }
+
+        // 剪贴板后台监听
+        match self.bundle.start_clipboard_watch(CLIPBOARD_POLL_INTERVAL) {
+            ClipboardStartResult::Started(watch) => {
+                self.clipboard_watch = Some(watch);
+                self.state.set_monitor_status(MonitorStatus::Listening);
+                self.log_msg("[*] 监听中 — 复制 B 站 / YouTube 链接即可播放。");
+            }
+            ClipboardStartResult::Unsupported { reason } => {
+                self.state
+                    .set_monitor_status(MonitorStatus::UnsupportedBackground {
+                        reason: reason.clone(),
+                    });
+                self.log_msg(&format!("[*] 不支持后台监听：{reason}"));
+            }
+            ClipboardStartResult::Failed { reason } => {
+                self.state.set_monitor_status(MonitorStatus::Failed {
+                    reason: reason.clone(),
+                });
+                self.log_msg(&format!("[!] 剪贴板监听启动失败：{reason}"));
+            }
+        }
+
+        // 处理冷启动 biliyt:// 链接
+        if let Some(url) = initial_url {
+            if let Some(link) = self.state.enqueue_protocol_url(&url) {
+                self.log_msg(&format!(
+                    "[*] 收到协议唤起链接，已入队：{}:{}",
+                    link.kind.as_str(),
+                    link.id
+                ));
+                self.worker.enqueue(link);
+            }
+        }
+    }
+
+    fn log_msg(&mut self, msg: &str) {
+        let (hms, _) = current_local_hms_hm();
+        self.logger.log("UI", msg);
+        self.state.push_log(hms, msg);
+    }
+
+    fn trigger_manual_clipboard_play(&mut self) {
+        match self.bundle.read_clipboard_text() {
+            Ok(text) => {
+                if let Some(link) = self.state.enqueue_manual_clipboard(&text) {
+                    self.log_msg(&format!(
+                        "[*] 从剪贴板触发播放：{}:{}",
+                        link.kind.as_str(),
+                        link.id
+                    ));
+                    self.worker.enqueue(link);
+                } else {
+                    self.log_msg("[*] 剪贴板中未识别到 B 站或 YouTube 链接。");
+                }
+            }
+            Err(err) => {
+                self.log_msg(&format!("[!] 读取剪贴板失败：{err}"));
+            }
+        }
+    }
+
+    fn trigger_refresh(&mut self) {
+        let (hms, _) = current_local_hms_hm();
+        self.state.refresh_monitor(hms);
+    }
+
+    fn start_qr_login(&mut self, mode: QrLoginMode) {
+        let Some(factory) = self.qr_transport_factory.clone() else {
+            self.qr_dialog
+                .open_static_failed(mode, "当前版本未接入扫码网络传输");
+            self.log_msg("[!] 无法打开扫码登录：未接入扫码网络传输。");
+            return;
+        };
+        match factory() {
+            Ok(transport) => {
+                let wake_ctx = self.egui_ctx.clone();
+                self.log_msg("[*] 正在打开扫码登录…");
+                self.qr_dialog.spawn(
+                    mode,
+                    QrTimings::default(),
+                    BoxedQrTransport(transport),
+                    move || {
+                        wake_ctx.request_repaint();
+                    },
+                );
+            }
+            Err(err) => {
+                self.qr_dialog.open_static_failed(mode, err.clone());
+                self.log_msg(&format!("[!] 初始化扫码客户端失败：{err}"));
+            }
+        }
+    }
+
+    fn handle_qr_action(&mut self, action: QrAction) {
+        for msg in self.qr_dialog.take_logs() {
+            self.log_msg(&msg);
+        }
+        match action {
+            QrAction::None => {}
+            QrAction::LoggedIn(sd) => {
+                if let Some(verifier) = self.sessdata_verifier.clone() {
+                    let wake_ctx = self.egui_ctx.clone();
+                    self.log_msg("[*] 扫码成功，正在后台验证登录态…");
+                    self.pending_verify =
+                        Some(SessdataVerifyTask::spawn(sd, verifier, move || {
+                            wake_ctx.request_repaint();
+                        }));
+                } else {
+                    self.log_msg("[!] 未配置登录态验证器，跳过远端验证直接应用。");
+                    let mut logs = Vec::new();
+                    apply_verify_outcome(
+                        SessdataVerifyOutcome::Verified(sd),
+                        &mut self.state,
+                        &self.bundle,
+                        &self.worker,
+                        |msg| logs.push(msg.to_string()),
+                    );
+                    for msg in logs {
+                        self.log_msg(&msg);
+                    }
+                }
+            }
+            QrAction::ClosedKeepExisting => {
+                self.log_msg("[*] 已取消重新登录，当前登录态保持不变。");
+            }
+            QrAction::RequestRetry => {
+                let mode = self.qr_dialog.mode;
+                self.start_qr_login(mode);
+            }
+            QrAction::QuitApp => {
+                self.log_msg("[*] 未完成登录，正在退出。");
+                self.request_quit();
+            }
+        }
+    }
+
+    fn drain_background_channels(&mut self, ctx: &egui::Context) {
+        // 1. 剪贴板后台监听事件
+        let mut cb_texts = Vec::new();
+        let mut cb_disconnected = false;
+        if let Some(watch) = self.clipboard_watch.as_ref() {
+            loop {
+                match watch.receiver.try_recv() {
+                    Ok(ev) => cb_texts.push(ev.text),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        cb_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for text in cb_texts {
+            if let Some(link) = self.state.enqueue_from_clipboard(&text) {
+                self.worker.enqueue(link);
+            }
+        }
+        if cb_disconnected {
+            self.clipboard_watch = None;
+            self.state.set_monitor_status(MonitorStatus::Failed {
+                reason: "剪贴板监听线程已断开".to_string(),
+            });
+            self.log_msg("[!] 剪贴板监听线程意外结束。");
+        }
+
+        // 2. 单实例热唤起消息
+        let mut activations = Vec::new();
+        if let Some(listener) = self.activation_listener.as_ref() {
+            while let Ok(msg) = listener.receiver.try_recv() {
+                activations.push(msg);
+            }
+        }
+        for msg in activations {
+            match msg {
+                ActivationMessage::ShowWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    if let Some(tray) = self.tray_hook.as_ref() {
+                        tray.set_visible(true);
+                    }
+                }
+                ActivationMessage::OpenUrl { url } => {
+                    if let Some(link) = self.state.enqueue_protocol_url(&url) {
+                        self.log_msg(&format!(
+                            "[*] 收到外部唤起链接：{}:{}",
+                            link.kind.as_str(),
+                            link.id
+                        ));
+                        self.worker.enqueue(link);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+        }
+
+        // 3. 播放引擎回投事件
+        for ev in self.worker.drain_events() {
+            match ev {
+                EngineEvent::Log(msg) => self.log_msg(&msg),
+                EngineEvent::History(entry) => self.state.push_history(entry),
+            }
+        }
+
+        // 4. 托盘命令接缝
+        let tray_cmds = self
+            .tray_hook
+            .as_ref()
+            .map(TrayHook::drain)
+            .unwrap_or_default();
+        for cmd in tray_cmds {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    if let Some(tray) = self.tray_hook.as_ref() {
+                        tray.set_visible(true);
+                    }
+                }
+                TrayCommand::HideWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    if let Some(tray) = self.tray_hook.as_ref() {
+                        tray.set_visible(false);
+                    }
+                }
+                TrayCommand::PlayFromClipboard => self.trigger_manual_clipboard_play(),
+                TrayCommand::Relogin => self.start_qr_login(QrLoginMode::Relogin),
+                TrayCommand::Quit => self.request_quit(),
+            }
+        }
+
+        // 5. 扫码模态窗驱动
+        if self.qr_dialog.is_open() {
+            let now = self.clock_origin.elapsed();
+            let act = self.qr_dialog.tick(now);
+            self.handle_qr_action(act);
+        }
+
+        // 6. 后台登录态验证结果（R4：验证通过才落盘并热更新引擎与切集上下文）
+        let verify_outcome = self
+            .pending_verify
+            .as_mut()
+            .and_then(SessdataVerifyTask::poll);
+        if let Some(outcome) = verify_outcome {
+            self.pending_verify = None;
+            let mut logs = Vec::new();
+            apply_verify_outcome(
+                outcome,
+                &mut self.state,
+                &self.bundle,
+                &self.worker,
+                |msg| logs.push(msg.to_string()),
+            );
+            for msg in logs {
+                self.log_msg(&msg);
+            }
+        }
+    }
+
+    fn request_quit(&mut self) {
+        self.state.request_exit();
+        self.shutdown_handles();
+        self.egui_ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// 退出时显式停止本应用持有的所有监听与工作线程（绝不杀 mpv，红线 13）。
+    pub fn shutdown_handles(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        self.qr_dialog.cancel_for_shutdown();
+        if let Some(mut task) = self.pending_verify.take() {
+            task.cancel();
+        }
+        if let Some(watch) = self.clipboard_watch.take() {
+            watch.stop();
+        }
+        if let Some(listener) = self.activation_listener.take() {
+            listener.stop();
+        }
+        self.worker.stop();
+    }
+}
+
+impl eframe::App for BiliYtApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_background_channels(ctx);
+        if self.qr_dialog.is_open() || self.pending_verify.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.clipboard_watch.is_some()
+            || self.activation_listener.is_some()
+            || self.tray_hook.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // 底部按钮栏固定到底部，避免长状态文案把它顶出 480×420 视口。
+        egui::Panel::bottom("biliyt_button_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(243, 244, 246))
+                    .inner_margin(Margin::symmetric(12, 8)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("从剪贴板播放").clicked() {
+                        self.trigger_manual_clipboard_play();
+                    }
+                    let refresh_enabled = self.state.is_refresh_enabled();
+                    if ui
+                        .add_enabled(refresh_enabled, egui::Button::new("刷新监听"))
+                        .clicked()
+                    {
+                        self.trigger_refresh();
+                    }
+                    if ui.button("重新登录").clicked() {
+                        self.start_qr_login(QrLoginMode::Relogin);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("退出").clicked() {
+                            self.request_quit();
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(246, 247, 249))
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                // 标题
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(version::WINDOW_TITLE)
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(28, 32, 38)),
+                    );
+                });
+                ui.add_space(6.0);
+
+                // 监听状态栏（不支持后台监听时明确提示原因与替代引导）
+                let (bg, border, fg) = status_colors(self.state.monitor_status());
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.state.monitor_status().status_bar_text())
+                                    .size(11.5)
+                                    .color(fg),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(8.0);
+
+                // 根据剩余空间分配「状态」与「播放历史」高度（显式扣除两个标题与 Frame 内边距），
+                // 保证 480×420 内日志区和历史区都不溢出、不压到底部按钮栏。
+                let avail = ui.available_height();
+                let item_gap = ui.spacing().item_spacing.y;
+                let frame_pad = 12.0; // inner_margin(6) * 2
+                let section_labels = 18.0 * 2.0 + 2.0 * 2.0 + 8.0 + item_gap * 4.0;
+                let content_budget = (avail - section_labels - frame_pad * 2.0).max(80.0);
+                let log_height = (content_budget * 0.52).floor().max(70.0);
+                let hist_height = (content_budget - log_height).floor().max(64.0);
+
+                // 状态日志区
+                ui.label(
+                    RichText::new("状态")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(55, 62, 72)),
+                );
+                ui.add_space(2.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(252, 252, 253))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(218, 222, 228)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(log_height);
+                        ScrollArea::vertical()
+                            .id_salt("biliyt_status_log")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for entry in self.state.logs() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(entry.format_line())
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(42, 46, 52)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
+
+                ui.add_space(8.0);
+
+                // 播放历史区
+                ui.label(
+                    RichText::new("播放历史")
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(55, 62, 72)),
+                );
+                ui.add_space(2.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(252, 252, 253))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(218, 222, 228)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(hist_height);
+                        ScrollArea::vertical()
+                            .id_salt("biliyt_history_log")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.state.history().is_empty() {
+                                    ui.label(
+                                        RichText::new("（暂无播放记录）")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(140, 146, 156)),
+                                    );
+                                } else {
+                                    for entry in self.state.history() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(entry.format_line())
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(42, 46, 52)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        // 扫码模态窗
+        if self.qr_dialog.is_open() {
+            let now = self.clock_origin.elapsed();
+            let act = show_qr_modal(&ctx, &mut self.qr_dialog, now);
+            self.handle_qr_action(act);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_handles();
+    }
+}
+
+fn status_colors(status: &MonitorStatus) -> (Color32, Color32, Color32) {
+    match status {
+        MonitorStatus::Listening => (
+            Color32::from_rgb(232, 246, 236),
+            Color32::from_rgb(180, 222, 192),
+            Color32::from_rgb(24, 102, 46),
+        ),
+        MonitorStatus::UnsupportedBackground { .. } => (
+            Color32::from_rgb(255, 245, 222),
+            Color32::from_rgb(235, 200, 130),
+            Color32::from_rgb(138, 78, 0),
+        ),
+        MonitorStatus::Failed { .. } => (
+            Color32::from_rgb(255, 235, 235),
+            Color32::from_rgb(235, 180, 180),
+            Color32::from_rgb(160, 32, 24),
+        ),
+        MonitorStatus::NotStarted => (
+            Color32::from_rgb(236, 239, 244),
+            Color32::from_rgb(210, 215, 224),
+            Color32::from_rgb(76, 84, 96),
+        ),
+    }
+}
+
+fn build_light_visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::light();
+    visuals.window_fill = Color32::WHITE;
+    visuals.panel_fill = Color32::from_rgb(246, 247, 249);
+    visuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::PlaybackEngine;
+    use biliyt_core::link::MatchedLink;
+    use biliyt_platform::{CredentialStore, PlatformResult};
+    use std::sync::mpsc::Sender;
+    use std::sync::Mutex;
+
+    struct FakeCredStore {
+        saved: Mutex<Vec<String>>,
+    }
+
+    impl FakeCredStore {
+        fn new() -> Self {
+            Self {
+                saved: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CredentialStore for FakeCredStore {
+        fn load_sessdata(&self) -> PlatformResult<Sessdata> {
+            Ok(self
+                .saved
+                .lock()
+                .unwrap()
+                .last()
+                .map(|s| Sessdata::new(s.clone()))
+                .unwrap_or_else(Sessdata::empty))
+        }
+
+        fn save_sessdata(&self, sessdata: &Sessdata) -> PlatformResult<()> {
+            self.saved
+                .lock()
+                .unwrap()
+                .push(sessdata.expose().to_string());
+            Ok(())
+        }
+    }
+
+    struct RecordingSessdataEngine {
+        updates: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PlaybackEngine for RecordingSessdataEngine {
+        fn play(&mut self, _link: &MatchedLink, _events: &Sender<EngineEvent>) {}
+
+        fn update_sessdata(&mut self, sessdata: &Sessdata) {
+            self.updates
+                .lock()
+                .unwrap()
+                .push(sessdata.expose().to_string());
+        }
+    }
+
+    #[test]
+    fn startup_login_action_matrix() {
+        let empty = Sessdata::empty();
+        let present = Sessdata::new("FAKE_TOKEN");
+
+        // store 不在场（降级态）绝不自动弹扫码
+        assert_eq!(
+            decide_startup_login_action(false, Ok(&empty)),
+            StartupLoginAction::StoreUnavailable
+        );
+        assert_eq!(
+            decide_startup_login_action(false, Ok(&present)),
+            StartupLoginAction::StoreUnavailable
+        );
+        assert_eq!(
+            decide_startup_login_action(false, Err("boom")),
+            StartupLoginAction::StoreUnavailable
+        );
+
+        // store 在场且为空 → 自动弹出 ColdStart 扫码
+        assert_eq!(
+            decide_startup_login_action(true, Ok(&empty)),
+            StartupLoginAction::PromptColdStartQr
+        );
+
+        // store 在场且非空 → 直接进入已登录态
+        assert_eq!(
+            decide_startup_login_action(true, Ok(&present)),
+            StartupLoginAction::LoggedIn
+        );
+
+        // store 读取报错 → 记录错误，不弹扫码
+        assert_eq!(
+            decide_startup_login_action(true, Err("disk err")),
+            StartupLoginAction::LoadError("disk err".to_string())
+        );
+    }
+
+    #[test]
+    fn sessdata_verify_runs_in_background_and_gates_save_and_engine_update() {
+        let store = Arc::new(FakeCredStore::new());
+        let bundle = PlatformBundle {
+            credential_store: Some(store.clone()),
+            ..PlatformBundle::unavailable()
+        };
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = PlaybackWorker::spawn(
+            Box::new(RecordingSessdataEngine {
+                updates: Arc::clone(&updates),
+            }),
+            || {},
+        );
+        let mut state = AppState::default();
+        state.set_logged_in(true);
+        let mut logs = Vec::new();
+
+        // 1. 失败验证器（且阻塞一下确认 spawn 不卡主线程）
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let fail_verifier: SessdataVerifier = Arc::new(move |_sd| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Err("SESSDATA 已失效".to_string())
+        });
+        let t0 = Instant::now();
+        let mut task = SessdataVerifyTask::spawn(Sessdata::new("BAD_NEW"), fail_verifier, || {});
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(task.poll(), None);
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let outcome = loop {
+            if let Some(o) = task.poll() {
+                break o;
+            }
+            assert!(Instant::now() < deadline, "verify task timed out");
+            thread::sleep(Duration::from_millis(5));
+        };
+        apply_verify_outcome(outcome, &mut state, &bundle, &worker, |m| {
+            logs.push(m.to_string())
+        });
+        worker.stop();
+        assert!(store.saved.lock().unwrap().is_empty());
+        assert!(updates.lock().unwrap().is_empty());
+        assert!(state.is_logged_in());
+        assert!(logs.iter().any(|l| l.contains("保留原登录态")));
+
+        // 2. 成功验证器：存盘 + 更新引擎 + 更新状态
+        let updates2 = Arc::new(Mutex::new(Vec::new()));
+        let mut worker2 = PlaybackWorker::spawn(
+            Box::new(RecordingSessdataEngine {
+                updates: Arc::clone(&updates2),
+            }),
+            || {},
+        );
+        state.set_logged_in(false);
+        logs.clear();
+        let ok_verifier: SessdataVerifier = Arc::new(|sd| {
+            if sd.expose() == "GOOD_TOKEN" {
+                Ok(())
+            } else {
+                Err("unexpected".to_string())
+            }
+        });
+        let mut task2 = SessdataVerifyTask::spawn(Sessdata::new("GOOD_TOKEN"), ok_verifier, || {});
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let outcome2 = loop {
+            if let Some(o) = task2.poll() {
+                break o;
+            }
+            assert!(Instant::now() < deadline, "verify task 2 timed out");
+            thread::sleep(Duration::from_millis(5));
+        };
+        apply_verify_outcome(outcome2, &mut state, &bundle, &worker2, |m| {
+            logs.push(m.to_string())
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while updates2.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker2.stop();
+        assert_eq!(*store.saved.lock().unwrap(), vec!["GOOD_TOKEN".to_string()]);
+        assert_eq!(*updates2.lock().unwrap(), vec!["GOOD_TOKEN".to_string()]);
+        assert!(state.is_logged_in());
+        assert!(logs.iter().any(|l| l.contains("验证通过")));
+    }
+}

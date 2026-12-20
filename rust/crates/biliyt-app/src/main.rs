@@ -1,2 +1,143 @@
-// App 程序入口
-fn main() {}
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! BiliYTPlayer 主程序入口。
+//!
+//! 负责参数解析（`--register-protocol` / `--unregister-protocol` / `biliyt://`）、
+//! 单实例守卫抢占/热唤起转发，然后以降级平台集合启动 egui 主窗口。
+//!
+//! Windows Release 子系统取舍：
+//! - 启用 `windows_subsystem = "windows"` 避免双击弹出黑框（对齐 legacy PyInstaller `--windowed`）；
+//! - 副作用是 Windows Release 无控制台，`eprintln!` 不可见；
+//! - 按红线 22，绝不为此在 Release 默认开启落盘日志：失败路径统一返回非零 `ExitCode::FAILURE`
+//!   并尽力写入 `dev_log`（Debug 构建或显式设置 `BILIYTPLAYER_LOG=1` 时可留痕排障）。
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use biliyt_app::app::{default_native_options, AppConfig, BiliYtApp, QrTransportFactory};
+use biliyt_app::dev_log::DevLogger;
+use biliyt_app::platform_bundle::PlatformBundle;
+use biliyt_app::playback::{build_bili_sessdata_verifier, PlaybackConfig, RealPlaybackEngine};
+use biliyt_app::version;
+use biliyt_core::link::parse_protocol_url;
+use biliyt_net::BiliQrTransport;
+use biliyt_platform::StartupAction;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let bundle = PlatformBundle::unavailable();
+    let logger = DevLogger::from_env(bundle.config_dir.clone());
+
+    if args.iter().skip(1).any(|a| a == "--unregister-protocol") {
+        return match bundle.unregister_protocol() {
+            Ok(removed) => {
+                logger.log(
+                    "PROTO",
+                    if removed {
+                        "已注销 biliyt:// 协议"
+                    } else {
+                        "未找到已注册的 biliyt:// 协议"
+                    },
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("无法注销 biliyt:// 协议：{err}");
+                logger.log("PROTO", &format!("注销失败: {err}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.iter().skip(1).any(|a| a == "--register-protocol") {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("无法获取当前可执行文件路径：{err}");
+                logger.log("PROTO", &format!("获取当前可执行文件路径失败: {err}"));
+                return ExitCode::FAILURE;
+            }
+        };
+        return match bundle.ensure_protocol_registered(&exe_path, true) {
+            Ok(_) => {
+                logger.log("PROTO", "已注册 biliyt:// 协议");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("无法注册 biliyt:// 协议：{err}");
+                logger.log("PROTO", &format!("注册失败: {err}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // 解析 biliyt:// 冷启动链接；非法协议参数（如 file://）直接丢弃退出，对齐 legacy。
+    let (saw_proto, launch_url) = parse_protocol_url(&args);
+    if saw_proto && launch_url.is_none() {
+        logger.log("PROTO", "收到非法 biliyt:// 参数，已丢弃退出");
+        return ExitCode::SUCCESS;
+    }
+
+    // 单实例抢占 / 热唤起转发（无后端时降级直接开窗）。
+    let (activation_listener, initial_url) =
+        match bundle.acquire_single_instance(launch_url.as_deref()) {
+            Ok(Some(StartupAction::Forwarded(_))) => {
+                logger.log("INST", "已向运行中的主实例转发唤起消息，退出");
+                return ExitCode::SUCCESS;
+            }
+            Ok(Some(StartupAction::Primary {
+                listener,
+                initial_url,
+            })) => (Some(listener), initial_url),
+            Ok(None) => (None, launch_url),
+            Err(err) => {
+                logger.log("INST", &format!("单实例守卫失败，降级启动: {err}"));
+                (None, launch_url)
+            }
+        };
+
+    // 生产 QR 传输工厂（惰性创建，只有用户主动点击「重新登录」时才创建客户端）。
+    let qr_factory: QrTransportFactory = Arc::new(|| {
+        BiliQrTransport::with_default()
+            .map(|t| Box::new(t) as Box<dyn biliyt_core::qr::QrTransport + Send>)
+    });
+
+    // 生产态扫码验证器（惰性创建客户端，仅在扫码成功后于后台线程调用）
+    let sessdata_verifier = build_bili_sessdata_verifier(None);
+
+    let options = default_native_options();
+    let app_bundle = bundle;
+    let exit_logger = logger.clone();
+    let res = eframe::run_native(
+        version::SINGLE_INSTANCE_ID,
+        options,
+        Box::new(move |cc| {
+            let wake_ctx = cc.egui_ctx.clone();
+            let engine_cfg = PlaybackConfig::production(app_bundle.clone(), logger.clone());
+            let engine = RealPlaybackEngine::new(engine_cfg, move || {
+                wake_ctx.request_repaint();
+            });
+            let config = AppConfig {
+                bundle: app_bundle,
+                engine: Box::new(engine),
+                initial_url,
+                activation_listener,
+                tray_hook: None,
+                qr_transport_factory: Some(qr_factory),
+                sessdata_verifier: Some(sessdata_verifier),
+                logger,
+                skip_auto_init: false,
+            };
+            Ok(Box::new(BiliYtApp::new(cc, config)))
+        }),
+    );
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("GUI 启动失败：{err}");
+            exit_logger.log("GUI", &format!("GUI 启动失败: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
