@@ -127,9 +127,7 @@ pub fn check_mpv_conf_profile_ordering(content: &str) -> Vec<ConfigViolation> {
             if GLOBAL_ONLY_KEYS.contains(&key.as_str()) {
                 violations.push(ConfigViolation {
                     line_no,
-                    message: format!(
-                        "红线 10 违规：无值全局选项 `{key}` 写在 profile 段头之后"
-                    ),
+                    message: format!("红线 10 违规：无值全局选项 `{key}` 写在 profile 段头之后"),
                 });
             }
         }

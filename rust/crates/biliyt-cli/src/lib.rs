@@ -1,10 +1,7 @@
-//! `biliyt-cli` 无头 CLI 库入口（暴露给集成测试复用）。
+//! `biliyt-cli` 无头 CLI 入口（运行时编排、配置合并、路径发现与探测已收口至 `biliyt-runtime`）。
 
 pub mod cli;
-pub mod config_check;
-pub mod config_merge;
 pub mod deps;
-pub mod env_store;
 pub mod login;
 pub mod play;
 pub mod probe;

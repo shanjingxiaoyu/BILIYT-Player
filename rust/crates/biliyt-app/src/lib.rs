@@ -6,7 +6,7 @@
 //! - [`fonts`] 运行时加载系统中文字体，不静态编入大字体；
 //! - [`qr_dialog`] 提供二维码矩阵绘制、后台线程状态机与模态窗；
 //! - [`app`] 组装 480×420 主窗口，退出时只停自身监听句柄，绝不杀 mpv；
-//! - [`playback`] 实现真实播放引擎（过渡期复用 `biliyt-cli` 运行时辅助接口）。
+//! - [`playback`] 实现真实播放引擎（基于共享运行时 `biliyt-runtime` 的 GUI 事件适配层）。
 
 pub mod app;
 pub mod dev_log;

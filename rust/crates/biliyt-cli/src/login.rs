@@ -2,9 +2,11 @@
 //! 全程绝不向 stdout/stderr 回显 SESSDATA。
 
 use crate::cli::LoginArgs;
-use crate::env_store::{resolve_env_path, save_sessdata, validate_loopback_base_url};
-use biliyt_core::qr::{PollOutcome, QrLogin, QrTransport, STATUS_SCANNED, STATUS_SUCCESS, STATUS_WAIT_SCAN};
+use biliyt_core::qr::{
+    PollOutcome, QrLogin, QrTransport, STATUS_SCANNED, STATUS_SUCCESS, STATUS_WAIT_SCAN,
+};
 use biliyt_net::{BiliQrConfig, BiliQrTransport};
+use biliyt_runtime::env_store::{resolve_env_path, save_sessdata, validate_loopback_base_url};
 use std::env;
 use std::path::Path;
 use std::thread;

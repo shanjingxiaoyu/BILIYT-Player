@@ -35,7 +35,10 @@ fn parse_conf_sections(content: &str, label: &str) -> Result<ParsedConf, String>
             .iter()
             .map(|v| format!("  L{}: {}", v.line_no, v.message))
             .collect();
-        return Err(format!("{label} 未通过红线 10 校验，拒绝合并：\n{}", details.join("\n")));
+        return Err(format!(
+            "{label} 未通过红线 10 校验，拒绝合并：\n{}",
+            details.join("\n")
+        ));
     }
 
     let mut globals: Vec<(String, String)> = Vec::new();
@@ -135,9 +138,13 @@ pub fn merge_mpv_configs(
 
     if !profiles.is_empty() {
         out.push('\n');
-        out.push_str("# ==============================================================================\n");
+        out.push_str(
+            "# ==============================================================================\n",
+        );
         out.push_str("# 以下为合并后的条件 profile 段 —— 全局选项不得写在以下任何段头之后\n");
-        out.push_str("# ==============================================================================\n");
+        out.push_str(
+            "# ==============================================================================\n",
+        );
         for (name, body) in &profiles {
             out.push('\n');
             out.push_str(&format!("[{name}]\n"));
@@ -150,7 +157,9 @@ pub fn merge_mpv_configs(
 
     let post_violations = check_mpv_conf_profile_ordering(&out);
     if !post_violations.is_empty() {
-        return Err(format!("合并后的 mpv.conf 未通过红线 10 自检: {post_violations:?}"));
+        return Err(format!(
+            "合并后的 mpv.conf 未通过红线 10 自检: {post_violations:?}"
+        ));
     }
     Ok(out)
 }
@@ -202,10 +211,9 @@ fn default_runtime_config_root(source_dir: &Path) -> PathBuf {
 const EXCLUDED_RUNTIME_SCRIPTS: [&str; 1] = ["bili-ipc.lua"];
 
 fn copy_dir_recursive(src: &Path, dst: &Path, exclude_names: &[&str]) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("创建运行时目录失败 ({}): {e}", dst.display()))?;
-    for entry in fs::read_dir(src)
-        .map_err(|e| format!("读取配置子目录失败 ({}): {e}", src.display()))?
+    fs::create_dir_all(dst).map_err(|e| format!("创建运行时目录失败 ({}): {e}", dst.display()))?;
+    for entry in
+        fs::read_dir(src).map_err(|e| format!("读取配置子目录失败 ({}): {e}", src.display()))?
     {
         let entry = entry.map_err(|e| format!("枚举目录项失败 ({}): {e}", src.display()))?;
         let name = entry.file_name();

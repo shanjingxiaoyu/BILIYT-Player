@@ -19,12 +19,11 @@ use biliyt_app::dev_log::DevLogger;
 use biliyt_app::engine::{EngineEvent, PlaybackEngine};
 use biliyt_app::platform_bundle::PlatformBundle;
 use biliyt_app::playback::{PlaybackConfig, RealPlaybackEngine};
-use biliyt_cli::probe::ProbeReport;
 use biliyt_core::link::{LinkKind, MatchedLink};
 use biliyt_core::yt::DeviceProfile;
 use biliyt_platform::{
-    Clock, CoordinatorTimeouts, MediaPause, MpvCommand, MpvEventRead, MpvEventStream, MpvIpc,
-    PlatformResult, ProcessGuard, ProcessInfo, Sessdata, SystemProxy,
+    Clock, CoordinatorTimeouts, HardwareProbeReport, MediaPause, MpvCommand, MpvEventRead,
+    MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata, SystemProxy,
 };
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -268,11 +267,12 @@ fn write_response(stream: &mut TcpStream, resp: MockResponse) -> std::io::Result
     stream.flush()
 }
 
-fn fixed_probe_report() -> ProbeReport {
-    ProbeReport {
+fn fixed_probe_report() -> HardwareProbeReport {
+    HardwareProbeReport {
         profile: DeviceProfile::from_hardware(1920, 1080, 60, Vec::new()),
         display_source: "mock".to_string(),
         gpu_source: "mock".to_string(),
+        display_is_fallback: false,
         notes: Vec::new(),
     }
 }

@@ -1,7 +1,7 @@
-use biliyt_cli::config_check::{
+use biliyt_runtime::config_check::{
     check_input_conf_forbidden_bindings, check_mpv_conf_profile_ordering,
 };
-use biliyt_cli::config_merge::{merge_mpv_configs, prepare_runtime_config_dir};
+use biliyt_runtime::config_merge::{merge_mpv_configs, prepare_runtime_config_dir};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,14 +93,32 @@ wasapi-exclusive-buffer=50000
 force-window=immediate
 ";
     let v = check_mpv_conf_profile_ordering(bad);
-    assert_eq!(v.len(), 7, "应抓出 7 个掉进 [HLG] 的已知全局选项（放行合法 profile 键）: {v:#?}");
-    assert!(v.iter().any(|x| x.message.contains("cache") && x.line_no == 11));
-    assert!(v.iter().any(|x| x.message.contains("keep-open") && x.line_no == 12));
-    assert!(v.iter().any(|x| x.message.contains("hwdec") && x.line_no == 13));
-    assert!(v.iter().any(|x| x.message.contains("ao") && x.line_no == 14));
-    assert!(v.iter().any(|x| x.message.contains("vo") && x.line_no == 15));
-    assert!(v.iter().any(|x| x.message.contains("wasapi-exclusive-buffer") && x.line_no == 16));
-    assert!(v.iter().any(|x| x.message.contains("force-window") && x.line_no == 17));
+    assert_eq!(
+        v.len(),
+        7,
+        "应抓出 7 个掉进 [HLG] 的已知全局选项（放行合法 profile 键）: {v:#?}"
+    );
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("cache") && x.line_no == 11));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("keep-open") && x.line_no == 12));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("hwdec") && x.line_no == 13));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("ao") && x.line_no == 14));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("vo") && x.line_no == 15));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("wasapi-exclusive-buffer") && x.line_no == 16));
+    assert!(v
+        .iter()
+        .any(|x| x.message.contains("force-window") && x.line_no == 17));
 
     let bad_headers = "\
 []
@@ -248,7 +266,11 @@ fn prepare_runtime_dir_merges_without_touching_source_and_respects_existing() {
     let src = tmp.path().join("src");
     let runtime = tmp.path().join("runtime");
     fs::create_dir_all(src.join("scripts")).unwrap();
-    fs::write(src.join("mpv-common.conf"), "vo=gpu-next\nkeep-open=yes\n[HDR10]\nprofile-restore=copy\ntone-mapping=spline\n").unwrap();
+    fs::write(
+        src.join("mpv-common.conf"),
+        "vo=gpu-next\nkeep-open=yes\n[HDR10]\nprofile-restore=copy\ntone-mapping=spline\n",
+    )
+    .unwrap();
     fs::write(src.join("mpv-linux.conf"), "ao=pipewire\n").unwrap();
     fs::write(src.join("input.conf"), "SPACE cycle pause\n").unwrap();
     fs::write(src.join("scripts/click-handler.lua"), "-- click\n").unwrap();
@@ -280,7 +302,10 @@ fn prepare_runtime_dir_merges_without_touching_source_and_respects_existing() {
         prepare_runtime_config_dir(&src_custom, "mpv-linux.conf", Some(&runtime_unused)).unwrap();
     assert!(prep2.used_existing_mpv_conf);
     assert_eq!(prep2.dir, src_custom);
-    assert_eq!(fs::read_to_string(src_custom.join("mpv.conf")).unwrap(), custom_text);
+    assert_eq!(
+        fs::read_to_string(src_custom.join("mpv.conf")).unwrap(),
+        custom_text
+    );
     assert!(!runtime_unused.exists());
 
     // 3) 既无 mpv.conf 也无 mpv-common.conf：明确报错

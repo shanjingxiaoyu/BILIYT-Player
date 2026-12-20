@@ -1,13 +1,26 @@
 //! 路径发现与 `.env` 登录态读写（严禁回显 SESSDATA）。
+//!
+//! 凭据解析、0600 原子写与控制字符拒绝一律委托给 `biliyt_platform::env_store`；
+//! 路径发现规则（`.env`、IPC 带 PID socket、mpv/yt-dlp/config/lua 发现与 loopback 校验）
+//! 保持现行语义不变。
 
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use biliyt_platform::{
+    load_sessdata_from_path, parse_sessdata_from_dotenv as platform_parse_sessdata,
+    save_sessdata_to_path, PlatformError, Sessdata,
+};
+
+fn platform_error_to_io(err: PlatformError) -> io::Error {
+    match err {
+        PlatformError::Io(io_err) => io_err,
+        PlatformError::InvalidData(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
+        other => io::Error::other(other.to_string()),
+    }
+}
 
 /// 默认 `.env` 路径：
 /// - 优先 `BILIYT_ENV_PATH`
@@ -41,83 +54,29 @@ pub fn resolve_env_path(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(".env")
 }
 
-/// 从 `.env` 读取 `SESSDATA`（支持注释行、空行、成对引号；缺失返回空串）。
+/// 从 `.env` 读取 `SESSDATA`（支持注释行、空行、成对引号；缺失或非普通文件返回空串）。
 /// 绝不打印返回的值。
 pub fn load_sessdata(path: &Path) -> io::Result<String> {
     if !path.is_file() {
         return Ok(String::new());
     }
-    let content = fs::read_to_string(path)?;
-    Ok(parse_sessdata_from_dotenv(&content))
+    load_sessdata_from_path(path)
+        .map(|s| s.expose().to_string())
+        .map_err(platform_error_to_io)
 }
 
+/// 从 `.env` 文本解析 `SESSDATA`（委托 `biliyt_platform`）。
 pub fn parse_sessdata_from_dotenv(content: &str) -> String {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let body = trimmed
-            .strip_prefix("export ")
-            .map(str::trim)
-            .unwrap_or(trimmed);
-        let Some((k, v)) = body.split_once('=') else {
-            continue;
-        };
-        if k.trim() == "SESSDATA" {
-            let val = v.trim();
-            let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-            {
-                &val[1..val.len() - 1]
-            } else {
-                val
-            };
-            return unquoted.trim().to_string();
-        }
-    }
-    String::new()
+    platform_parse_sessdata(content).expose().to_string()
 }
 
-/// 按现版约定写入 `.env`（含说明注释 + `SESSDATA=...`）。
-/// Unix 下以 `mode(0o600)` 创建临时文件，并在已存在时显式收紧权限为 `0600`（失败直接报错，不吞）。
+/// 按现版约定写入 `.env`（委托 `biliyt_platform::save_sessdata_to_path`）：
+/// - 拒绝含换行/回车等控制字符的值（防 `.env` 行注入）；
+/// - 原子临时文件 + `sync_all` + `rename`；
+/// - Unix 下强制 `0600` 权限（含预存 tmp 文件场景）。
 pub fn save_sessdata(path: &Path, sessdata: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!(
-        "# B 站登录态 Cookie — 扫码登录自动保存，请勿分享。\nSESSDATA={}\n",
-        sessdata.trim()
-    );
-    let tmp_path = path.with_extension("env.tmp");
-    #[cfg(unix)]
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        // 若 tmp 文件已存在，OpenOptions::mode 不会修改旧权限，必须显式收紧且不吞错误
-        let mut perms = file.metadata()?.permissions();
-        perms.set_mode(0o600);
-        file.set_permissions(perms)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let wrapped = Sessdata::new(sessdata);
+    save_sessdata_to_path(path, &wrapped).map_err(platform_error_to_io)
 }
 
 /// 校验测试用 API 基础地址覆盖仅允许 loopback（`127.0.0.1` / `::1` / `localhost`，可带端口，`http`/`https`）。
@@ -243,6 +202,21 @@ pub fn resolve_config_dir(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from("rust/config")
 }
 
+/// 解析 mpv 配置源目录：仅认显式 `source_config_dir` 与 [`resolve_config_dir(None)`] 兜底，
+/// 绝不误用用户数据目录（如 `~/.config/BiliYTPlayer`，那里只放 `.env` 和开发日志，不含 `mpv-common.conf`）。
+pub fn resolve_mpv_source_config_dir(source_config_dir: Option<&Path>) -> PathBuf {
+    resolve_mpv_source_config_dir_with(source_config_dir, || resolve_config_dir(None))
+}
+
+pub(crate) fn resolve_mpv_source_config_dir_with(
+    source_config_dir: Option<&Path>,
+    fallback: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    source_config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(fallback)
+}
+
 /// 解析 `bili-ipc.lua` 路径（红线 5：发布包优先 exe 同级，其次 `<config_dir>/scripts/bili-ipc.lua`）。
 pub fn discover_lua_script(explicit: Option<&Path>, config_dir: &Path) -> Option<PathBuf> {
     if let Some(p) = explicit {
@@ -313,5 +287,37 @@ pub fn resolve_ipc_path(explicit: Option<&str>) -> String {
         dir.join(format!("bili-mpv-ipc-{}.sock", std::process::id()))
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn load_sessdata_on_directory_returns_empty_and_save_rejects_control_chars() {
+        let unique = format!(
+            "biliyt-rt-env-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 目录不是普通文件：保住 CLI 旧语义返回空串而非 IsADirectory 报错
+        assert_eq!(load_sessdata(&dir).unwrap(), "");
+
+        // 写入含控制字符（如换行）被平台层拒绝，防止 .env 行注入
+        let env_file = dir.join(".env");
+        let err = save_sessdata(&env_file, "TOKEN\nINJECTED=1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!env_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

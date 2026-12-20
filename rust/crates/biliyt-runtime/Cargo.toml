@@ -1,0 +1,10 @@
+[package]
+name = "biliyt-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+biliyt-core = { path = "../biliyt-core" }
+biliyt-net = { path = "../biliyt-net" }
+biliyt-platform = { path = "../biliyt-platform" }

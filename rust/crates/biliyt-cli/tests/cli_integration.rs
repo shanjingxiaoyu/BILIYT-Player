@@ -1,17 +1,10 @@
-use biliyt_cli::cli::{parse_args, Command, PlayArgs, VERSION};
-use biliyt_cli::deps::discover_js_runtime;
-use biliyt_cli::env_store::{
-    load_sessdata, parse_sessdata_from_dotenv, resolve_lua_script_for_config, save_sessdata,
-    validate_loopback_base_url,
-};
+use biliyt_cli::cli::{parse_args, Command, VERSION};
 use biliyt_cli::login::execute_qr_login;
-use biliyt_cli::play::play_youtube_with_cache;
-use biliyt_cli::probe::{
-    apply_max_height_override, format_probe_report, is_fallback_display_source, parse_drm_modes,
-    parse_lspci_output, parse_xrandr_output, probe_device,
-};
 use biliyt_core::qr::QrTransport;
-use biliyt_core::throttle::{ProxyKey, ThrottleCache};
+use biliyt_runtime::env_store::{
+    load_sessdata, parse_sessdata_from_dotenv, validate_loopback_base_url,
+};
+use biliyt_runtime::probe::{format_probe_report, probe_device};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
@@ -22,6 +15,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use biliyt_cli::cli::PlayArgs;
+#[cfg(unix)]
+use biliyt_cli::play::{
+    build_session_config, play_youtube_with_cache, play_youtube_with_session_config,
+};
+#[cfg(unix)]
+use biliyt_core::throttle::{ProxyKey, ThrottleCache};
+#[cfg(unix)]
+use biliyt_platform::{HardwareProbeReport, PlatformResult, SystemProxy};
+#[cfg(unix)]
+use biliyt_runtime::deps::discover_js_runtime;
+#[cfg(unix)]
+use biliyt_runtime::env_store::{resolve_lua_script_for_config, save_sessdata};
+#[cfg(unix)]
+use biliyt_runtime::probe::apply_max_height_override;
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -111,10 +121,7 @@ impl LoopbackServer {
                 let _method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("/");
                 if path == "/__stop__" {
-                    let _ = write_response(
-                        &mut stream,
-                        MockResponse::json("{}"),
-                    );
+                    let _ = write_response(&mut stream, MockResponse::json("{}"));
                     break;
                 }
                 cap_clone.lock().unwrap().push(raw.clone());
@@ -138,7 +145,10 @@ impl Drop for LoopbackServer {
     fn drop(&mut self) {
         let host_port = self.base_url.trim_start_matches("http://");
         if let Ok(mut s) = TcpStream::connect(host_port) {
-            let _ = write!(s, "GET /__stop__ HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+            let _ = write!(
+                s,
+                "GET /__stop__ HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+            );
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -202,8 +212,20 @@ fn cli_arg_parsing_and_error_cases() {
     assert!(parse_args(&["probe-device", "--nope"]).is_err());
     assert!(parse_args(&["check-deps", "--nope"]).is_err());
     assert!(parse_args(&["play", "--max-height", "0", "https://youtu.be/dQw4w9WgXcQ"]).is_err());
-    assert!(parse_args(&["play", "--max-height", "99999", "https://youtu.be/dQw4w9WgXcQ"]).is_err());
-    assert!(parse_args(&["play", "--max-height", "abc", "https://youtu.be/dQw4w9WgXcQ"]).is_err());
+    assert!(parse_args(&[
+        "play",
+        "--max-height",
+        "99999",
+        "https://youtu.be/dQw4w9WgXcQ"
+    ])
+    .is_err());
+    assert!(parse_args(&[
+        "play",
+        "--max-height",
+        "abc",
+        "https://youtu.be/dQw4w9WgXcQ"
+    ])
+    .is_err());
 
     let parsed = parse_args(&[
         "play",
@@ -230,11 +252,17 @@ fn cli_arg_parsing_and_error_cases() {
     let h_out = String::from_utf8_lossy(&help.stdout);
     assert!(h_out.contains("play <url>") && h_out.contains("check-deps"));
 
-    let ver = ProcCommand::new(bin_path()).arg("--version").output().unwrap();
+    let ver = ProcCommand::new(bin_path())
+        .arg("--version")
+        .output()
+        .unwrap();
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).contains(VERSION));
 
-    let bad = ProcCommand::new(bin_path()).arg("no-such-cmd").output().unwrap();
+    let bad = ProcCommand::new(bin_path())
+        .arg("no-such-cmd")
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
     assert!(!String::from_utf8_lossy(&bad.stderr).is_empty());
 }
@@ -249,27 +277,35 @@ fn probe_device_fallback_and_parsers() {
     let txt = format_probe_report(&rep);
     assert!(txt.contains("1920x1080@60Hz"));
 
-    let xrandr = "\
+    #[cfg(target_os = "linux")]
+    {
+        use biliyt_platform::linux::{parse_drm_modes, parse_lspci_output, parse_xrandr_output};
+
+        let xrandr = "\
 Screen 0: minimum 16 x 16, current 2880 x 1800, maximum 32767 x 32767
 HDMI-1 disconnected (normal left inverted right x axis y axis)
 eDP-1 connected primary 2880x1800+0+0 (normal left inverted right x axis y axis) 300mm x 190mm
    2880x1800     89.98*+
    1920x1080     60.00
 ";
-    assert_eq!(parse_xrandr_output(xrandr), Some((2880, 1800, 90)));
-    assert_eq!(parse_xrandr_output("Screen 0: nothing here\n"), None);
-    assert_eq!(parse_drm_modes("\n2560x1440\n1920x1080\n"), Some((2560, 1440)));
-    assert_eq!(parse_drm_modes("bad\n"), None);
+        assert_eq!(parse_xrandr_output(xrandr), Some((2880, 1800, 90)));
+        assert_eq!(parse_xrandr_output("Screen 0: nothing here\n"), None);
+        assert_eq!(
+            parse_drm_modes("\n2560x1440\n1920x1080\n"),
+            Some((2560, 1440))
+        );
+        assert_eq!(parse_drm_modes("bad\n"), None);
 
-    let lspci = "\
+        let lspci = "\
 00:00.0 Host bridge: Intel Corporation Device 4601
 00:02.0 VGA compatible controller: Intel Corporation Alder Lake-UP3 GT2 [Iris Xe Graphics] (rev 0c)
 02:00.0 3D controller: NVIDIA Corporation GA107M [GeForce RTX 2050] (rev a1)
 ";
-    let gpus = parse_lspci_output(lspci);
-    assert_eq!(gpus.len(), 2);
-    assert!(gpus[0].contains("Iris Xe Graphics"));
-    assert!(gpus[1].contains("GeForce RTX 2050"));
+        let gpus = parse_lspci_output(lspci);
+        assert_eq!(gpus.len(), 2);
+        assert!(gpus[0].contains("Iris Xe Graphics"));
+        assert!(gpus[1].contains("GeForce RTX 2050"));
+    }
 
     // 真跑二进制验证 --fallback
     let out = ProcCommand::new(bin_path())
@@ -288,8 +324,14 @@ FOO=bar
 export SESSDATA=\"fake%2Ctoken%2C123\"
 ";
     assert_eq!(parse_sessdata_from_dotenv(raw), "fake%2Ctoken%2C123");
-    assert_eq!(parse_sessdata_from_dotenv("\u{feff}SESSDATA=bom_token\n"), "bom_token");
-    assert_eq!(parse_sessdata_from_dotenv("\u{feff}# only comment\nSESSDATA=after_bom\n"), "after_bom");
+    assert_eq!(
+        parse_sessdata_from_dotenv("\u{feff}SESSDATA=bom_token\n"),
+        "bom_token"
+    );
+    assert_eq!(
+        parse_sessdata_from_dotenv("\u{feff}# only comment\nSESSDATA=after_bom\n"),
+        "after_bom"
+    );
     assert_eq!(parse_sessdata_from_dotenv("# only comment\n"), "");
 }
 
@@ -308,7 +350,10 @@ fn save_sessdata_tightens_existing_tmp_permissions() {
 
     save_sessdata(&env_file, "FAKE_ONLY_TOKEN").unwrap();
     let mode = fs::metadata(&env_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "预存 0644 tmp 文件后最终 .env 权限仍必须收紧到 0600");
+    assert_eq!(
+        mode, 0o600,
+        "预存 0644 tmp 文件后最终 .env 权限仍必须收紧到 0600"
+    );
 }
 
 #[test]
@@ -521,7 +566,11 @@ fn login_cli_loopback_success_and_expired() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("https://qr.local/login"));
@@ -530,7 +579,9 @@ fn login_cli_loopback_success_and_expired() {
 
     // 确认 poll 带上了 buvid3
     let reqs = srv.captured_requests();
-    assert!(reqs.iter().any(|r| r.contains("qrcode/poll") && r.to_lowercase().contains("buvid3=buv")));
+    assert!(reqs
+        .iter()
+        .any(|r| r.contains("qrcode/poll") && r.to_lowercase().contains("buvid3=buv")));
 
     // 过期场景
     let exp_env = tmp.path().join("exp.env");
@@ -634,7 +685,11 @@ fn check_deps_found_and_missing() {
         ])
         .output()
         .unwrap();
-    assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     let out_s = String::from_utf8_lossy(&ok.stdout);
     assert!(out_s.contains("mpv v9.9.9-fake"));
     assert!(out_s.contains("2026.99.99"));
@@ -681,11 +736,14 @@ fn assert_merged_config_dir(argv: &[String], source_cfg: &Path) {
     assert!(mpv_conf_path.is_file(), "运行时 --config-dir 缺少 mpv.conf");
     let mpv_conf = fs::read_to_string(&mpv_conf_path).unwrap();
     assert!(
-        biliyt_cli::config_check::check_mpv_conf_profile_ordering(&mpv_conf).is_empty(),
+        biliyt_runtime::config_check::check_mpv_conf_profile_ordering(&mpv_conf).is_empty(),
         "生成的 mpv.conf 违反红线 10:\n{mpv_conf}"
     );
     for needle in ["vo=gpu-next", "keep-open=yes", "[HDR10]", "[HLG]"] {
-        assert!(mpv_conf.contains(needle), "mpv.conf 缺少 common 项 {needle}");
+        assert!(
+            mpv_conf.contains(needle),
+            "mpv.conf 缺少 common 项 {needle}"
+        );
     }
     if cfg!(windows) {
         assert!(mpv_conf.contains("gpu-api=d3d11") && mpv_conf.contains("ao=wasapi"));
@@ -693,9 +751,14 @@ fn assert_merged_config_dir(argv: &[String], source_cfg: &Path) {
         assert!(mpv_conf.contains("gpu-api=auto") && mpv_conf.contains("ao=pipewire,pulse,alsa"));
     }
     let input_conf_path = cfg_dir.join("input.conf");
-    assert!(input_conf_path.is_file(), "运行时 --config-dir 缺少 input.conf");
+    assert!(
+        input_conf_path.is_file(),
+        "运行时 --config-dir 缺少 input.conf"
+    );
     let input_conf = fs::read_to_string(&input_conf_path).unwrap();
-    assert!(biliyt_cli::config_check::check_input_conf_forbidden_bindings(&input_conf).is_empty());
+    assert!(
+        biliyt_runtime::config_check::check_input_conf_forbidden_bindings(&input_conf).is_empty()
+    );
     assert!(cfg_dir.join("scripts/click-handler.lua").is_file());
     assert!(
         !cfg_dir.join("scripts/bili-ipc.lua").exists(),
@@ -705,7 +768,11 @@ fn assert_merged_config_dir(argv: &[String], source_cfg: &Path) {
         .iter()
         .filter(|a| a.starts_with("--script=") && a.ends_with("bili-ipc.lua"))
         .collect();
-    assert_eq!(script_args.len(), 1, "bili-ipc.lua 应仅通过 --script= 加载一次: {argv:#?}");
+    assert_eq!(
+        script_args.len(),
+        1,
+        "bili-ipc.lua 应仅通过 --script= 加载一次: {argv:#?}"
+    );
 }
 
 #[cfg(unix)]
@@ -768,7 +835,11 @@ fn play_bili_bv_and_pgc_via_loopback_and_fake_mpv() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains(fake_sess) && !stderr.contains(fake_sess));
@@ -783,10 +854,12 @@ fn play_bili_bv_and_pgc_via_loopback_and_fake_mpv() {
     assert_merged_config_dir(&argv, &rust_config_dir());
     assert_eq!(argv[0], "https://cdn.local/v1080.m4s");
     assert!(argv.contains(&"--audio-file=https://cdn.local/a192.m4s".to_string()));
-    assert!(argv.iter().any(|a| a.starts_with(
-        &format!("--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA={fake_sess}")
-    )));
-    assert!(argv.iter().any(|a| a.starts_with("--script=") && a.ends_with("bili-ipc.lua")));
+    assert!(argv.iter().any(|a| a.starts_with(&format!(
+        "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA={fake_sess}"
+    ))));
+    assert!(argv
+        .iter()
+        .any(|a| a.starts_with("--script=") && a.ends_with("bili-ipc.lua")));
 
     // 2) EP (PGC)
     let out_ep = ProcCommand::new(bin_path())
@@ -806,7 +879,11 @@ fn play_bili_bv_and_pgc_via_loopback_and_fake_mpv() {
         ])
         .output()
         .unwrap();
-    assert!(out_ep.status.success(), "stderr={}", String::from_utf8_lossy(&out_ep.stderr));
+    assert!(
+        out_ep.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ep.stderr)
+    );
     let argv_ep: Vec<String> = fs::read_to_string(&argv_log)
         .unwrap()
         .lines()
@@ -872,7 +949,11 @@ fn play_youtube_direct_throttled_and_botcheck_fallback() {
         ])
         .output()
         .unwrap();
-    assert!(out_ok.status.success(), "stderr={}", String::from_utf8_lossy(&out_ok.stderr));
+    assert!(
+        out_ok.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
     let argv_ok: Vec<String> = fs::read_to_string(&argv_log)
         .unwrap()
         .lines()
@@ -885,7 +966,9 @@ fn play_youtube_direct_throttled_and_botcheck_fallback() {
     assert!(argv_ok.contains(&format!("--sub-file={}/ok/zh.vtt", cdn.base_url)));
     assert!(argv_ok.contains(&"--user-agent=MockUA/1.0 (Foo, Bar)".to_string()));
     assert!(argv_ok.contains(&"--http-header-fields=Accept: */*".to_string()));
-    assert!(!argv_ok.iter().any(|a| a.contains("Host:") || a.contains("Accept-Language:")));
+    assert!(!argv_ok
+        .iter()
+        .any(|a| a.contains("Host:") || a.contains("Accept-Language:")));
 
     // 2) 探测 403 → 第二次带 android client 重拉
     let fake_ytdlp_403 = tmp.path().join("yt-dlp-403.sh");
@@ -976,7 +1059,10 @@ fn play_youtube_direct_throttled_and_botcheck_fallback() {
     assert!(bot_err.contains("人机验证"));
     let node_pos = bot_err.find("建议更换干净代理节点").unwrap();
     let check_pos = bot_err.find("人机验证").unwrap();
-    assert!(node_pos < check_pos, "换节点提示应排在人机验证说明前面: {bot_err}");
+    assert!(
+        node_pos < check_pos,
+        "换节点提示应排在人机验证说明前面: {bot_err}"
+    );
 }
 
 #[cfg(unix)]
@@ -1051,8 +1137,15 @@ fn play_youtube_throttle_cache_hit_behavior() {
     assert_eq!(rc, 0);
     let calls = fs::read_to_string(&ytdlp_log).unwrap();
     assert_eq!(calls.lines().count(), 1);
-    assert!(calls.contains("player_client=android"), "限流缓存命中应首发 android: {calls}");
-    assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "限流缓存命中不应再发 Range 探测");
+    assert!(
+        calls.contains("player_client=android"),
+        "限流缓存命中应首发 android: {calls}"
+    );
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        0,
+        "限流缓存命中不应再发 Range 探测"
+    );
 
     // 2) 缓存命中限流=true 且 yt-dlp 触发 bot-check：回退 ytdl_hook 必须带 force_android
     let fake_ytdlp_bot = tmp.path().join("yt-dlp-cache-bot.sh");
@@ -1080,9 +1173,8 @@ fn play_youtube_throttle_cache_hit_behavior() {
         .map(String::from)
         .collect();
     assert!(
-        argv_bot
-            .iter()
-            .any(|a| a.starts_with("--ytdl-raw-options=") && a.contains("extractor-args=youtube:player_client=android")),
+        argv_bot.iter().any(|a| a.starts_with("--ytdl-raw-options=")
+            && a.contains("extractor-args=youtube:player_client=android")),
         "限流缓存命中回退时必须透传 force_android: {argv_bot:#?}"
     );
 
@@ -1103,22 +1195,39 @@ fn play_youtube_throttle_cache_hit_behavior() {
     let calls_ok = fs::read_to_string(&ytdlp_log).unwrap();
     assert_eq!(calls_ok.lines().count(), 1);
     assert!(!calls_ok.contains("player_client=android"));
-    assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "不限流缓存命中应跳过 Range 探测");
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        0,
+        "不限流缓存命中应跳过 Range 探测"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn play_max_height_override_and_probe_fallback_helpers() {
-    assert!(is_fallback_display_source("默认画像（已强制回退）"));
-    assert!(is_fallback_display_source("未实现（Windows 探测留待 T10）"));
-    assert!(!is_fallback_display_source("xrandr --current"));
-
+    // 布尔契约断言：回退判定只认 display_is_fallback，不靠文案关键词猜
     let mut rep = probe_device(true);
-    assert!(rep.is_display_fallback());
+    assert!(rep.display_is_fallback);
+    let fb_rep = HardwareProbeReport::fallback("forced fallback");
+    assert!(fb_rep.display_is_fallback);
+    let drm_real = HardwareProbeReport {
+        profile: biliyt_core::yt::DeviceProfile::from_hardware(2560, 1440, 60, Vec::new()),
+        display_source: "drm:card1-eDP-1/modes（刷新率默认 60Hz）".into(),
+        gpu_source: "lspci".into(),
+        display_is_fallback: false,
+        notes: Vec::new(),
+    };
+    assert!(
+        !drm_real.display_is_fallback,
+        "真屏文案含「刷新率默认 60Hz」时 display_is_fallback 必须保持 false"
+    );
+
     apply_max_height_override(&mut rep.profile, 720);
     assert_eq!(rep.profile.max_height, 720);
     assert!(rep.profile.summary.contains("上限 720p"));
-    assert!(biliyt_core::yt::build_ytdl_format(&rep.profile).contains("[width<=1280][height<=1280]"));
+    assert!(
+        biliyt_core::yt::build_ytdl_format(&rep.profile).contains("[width<=1280][height<=1280]")
+    );
 
     let tmp = TempDir::new("play-max-h");
     let argv_log = tmp.path().join("argv.txt");
@@ -1147,7 +1256,11 @@ fn play_max_height_override_and_probe_fallback_helpers() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("上限 720p(手动覆盖)"), "stdout={stdout}");
     let argv: Vec<String> = fs::read_to_string(&argv_log)
@@ -1168,7 +1281,10 @@ fn check_deps_js_runtime_detection() {
     fs::create_dir_all(&path_dir).unwrap();
 
     // 均不存在
-    assert_eq!(discover_js_runtime(Some(&ytdlp_dir), Some(path_dir.as_os_str())), None);
+    assert_eq!(
+        discover_js_runtime(Some(&ytdlp_dir), Some(path_dir.as_os_str())),
+        None
+    );
     // PATH 中有 node
     let node_bin = path_dir.join("node");
     fs::write(&node_bin, "#!/bin/sh\n").unwrap();
@@ -1205,9 +1321,15 @@ fn check_deps_js_runtime_detection() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "无 JS 运行时不应视为必需依赖失败: stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "无 JS 运行时不应视为必需依赖失败: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("[WARN]") && stdout.contains("js-runtime") && stdout.contains("QuickJS"));
+    assert!(
+        stdout.contains("[WARN]") && stdout.contains("js-runtime") && stdout.contains("QuickJS")
+    );
 }
 
 #[cfg(unix)]
@@ -1223,10 +1345,7 @@ fn play_unknown_url_and_mpv_early_exit_error() {
     let argv_log = tmp.path().join("argv.txt");
     let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 2, "ERROR: Failed to open stream");
     let fake_ytdlp = tmp.path().join("yt-dlp-fail.sh");
-    write_executable(
-        &fake_ytdlp,
-        "#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n",
-    );
+    write_executable(&fake_ytdlp, "#!/bin/sh\necho 'ERROR: boom' >&2\nexit 1\n");
 
     let out = ProcCommand::new(bin_path())
         .env("BILIYT_RUNTIME_CONFIG_DIR", tmp.path().join("runtime-cfg"))
@@ -1277,7 +1396,11 @@ fn play_respects_existing_mpv_conf_in_config_dir() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let argv: Vec<String> = fs::read_to_string(&argv_log)
         .unwrap()
         .lines()
@@ -1285,8 +1408,14 @@ fn play_respects_existing_mpv_conf_in_config_dir() {
         .collect();
     assert_argv_redlines(&argv);
     assert!(argv.contains(&format!("--config-dir={}", user_cfg.display())));
-    assert_eq!(fs::read_to_string(user_cfg.join("mpv.conf")).unwrap(), custom_conf);
-    assert!(!unused_runtime.exists(), "已有 mpv.conf 时不应创建运行时合并目录");
+    assert_eq!(
+        fs::read_to_string(user_cfg.join("mpv.conf")).unwrap(),
+        custom_conf
+    );
+    assert!(
+        !unused_runtime.exists(),
+        "已有 mpv.conf 时不应创建运行时合并目录"
+    );
 
     // 若用户配置目录 scripts/bili-ipc.lua 已存在（mpv 会自动加载），不应再显式传 --script=
     let user_scripts = user_cfg.join("scripts");
@@ -1320,7 +1449,149 @@ fn play_respects_existing_mpv_conf_in_config_dir() {
         .map(String::from)
         .collect();
     assert!(
-        !argv_dup.iter().any(|a| a.starts_with("--script=") && a.ends_with("bili-ipc.lua")),
+        !argv_dup
+            .iter()
+            .any(|a| a.starts_with("--script=") && a.ends_with("bili-ipc.lua")),
         "用户目录 scripts/ 已有 bili-ipc.lua 时 argv 不得再显式传 --script=: {argv_dup:#?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_system_proxy_injection_reaches_ytdlp_and_mpv_and_respects_no_proxy() {
+    struct CountingSystemProxy {
+        proxy: Option<String>,
+        calls: AtomicUsize,
+    }
+
+    impl SystemProxy for CountingSystemProxy {
+        fn raw_system_proxy(&self) -> PlatformResult<Option<String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.proxy.clone())
+        }
+    }
+
+    let tmp = TempDir::new("cli-sys-proxy");
+    let runtime_cfg = tmp.path().join("runtime-cfg");
+    let mpv_argv_log = tmp.path().join("mpv_argv.txt");
+    let ytdlp_argv_log = tmp.path().join("ytdlp_argv.txt");
+    let fake_mpv = write_fake_mpv(tmp.path(), &mpv_argv_log, 0, "");
+
+    let fake_ytdlp = tmp.path().join("yt-dlp-proxy.sh");
+    // 注意：返回无 filesize 的直链流，跳过 Range 探测，保持全程零网络
+    let yt_json = r#"{"title":"YT Proxy Test","formats":[{"format_id":"18","url":"http://127.0.0.1:1/v.mp4","protocol":"https","vcodec":"avc1","acodec":"mp4a.40.2","width":640,"height":360,"fps":30,"tbr":600}]}"#;
+    write_executable(
+        &fake_ytdlp,
+        &format!(
+            "#!/bin/sh\n\
+             : > '{log}'\n\
+             for arg in \"$@\"; do\n\
+               printf '%s\\n' \"$arg\" >> '{log}'\n\
+             done\n\
+             printf '%s\\n' '{json}'\n",
+            log = ytdlp_argv_log.display(),
+            json = yt_json
+        ),
+    );
+
+    let fixed_probe = HardwareProbeReport {
+        profile: biliyt_core::yt::DeviceProfile::from_hardware(1920, 1080, 60, Vec::new()),
+        display_source: "mock".into(),
+        gpu_source: "mock".into(),
+        display_is_fallback: false,
+        notes: Vec::new(),
+    };
+
+    // 1) 未禁用代理：注入的系统代理透传给 yt-dlp (--proxy) 和 mpv (--http-proxy=)
+    let sys_proxy = Arc::new(CountingSystemProxy {
+        proxy: Some("http://alice:secret@127.0.0.1:7890".into()),
+        calls: AtomicUsize::new(0),
+    });
+    let args = PlayArgs {
+        url: "https://youtu.be/dQw4w9WgXcQ".into(),
+        mpv: Some(fake_mpv.clone()),
+        ytdlp: Some(fake_ytdlp.clone()),
+        no_proxy: false,
+        ..Default::default()
+    };
+    let mut cfg = build_session_config(&args);
+    cfg.system_proxy = Some(sys_proxy.clone());
+    cfg.get_env = Arc::new(|_| None);
+    cfg.probe_override = Some(fixed_probe.clone());
+
+    let mut cache = ThrottleCache::new();
+    let rc = play_youtube_with_session_config(
+        cfg,
+        &fake_mpv,
+        &runtime_cfg,
+        "/tmp/ipc.sock".into(),
+        None,
+        "dQw4w9WgXcQ",
+        &mut cache,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(sys_proxy.calls.load(Ordering::SeqCst), 1);
+
+    let ytdlp_argv: Vec<String> = fs::read_to_string(&ytdlp_argv_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(
+        ytdlp_argv.contains(&"--proxy=http://alice:secret@127.0.0.1:7890".to_string()),
+        "yt-dlp 未收到系统代理参数: {ytdlp_argv:#?}"
+    );
+    let mpv_argv: Vec<String> = fs::read_to_string(&mpv_argv_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(
+        mpv_argv.contains(&"--http-proxy=http://alice:secret@127.0.0.1:7890".to_string()),
+        "mpv 未收到系统代理参数: {mpv_argv:#?}"
+    );
+
+    // 2) --no-proxy 禁用代理：绝不调用 SystemProxy，yt-dlp 与 mpv 均无代理参数
+    let sys_proxy_disabled = Arc::new(CountingSystemProxy {
+        proxy: Some("http://127.0.0.1:7890".into()),
+        calls: AtomicUsize::new(0),
+    });
+    let args_no = PlayArgs {
+        no_proxy: true,
+        ..args
+    };
+    let mut cfg_no = build_session_config(&args_no);
+    cfg_no.system_proxy = Some(sys_proxy_disabled.clone());
+    cfg_no.get_env = Arc::new(|_| None);
+    cfg_no.probe_override = Some(fixed_probe);
+
+    let rc_no = play_youtube_with_session_config(
+        cfg_no,
+        &fake_mpv,
+        &runtime_cfg,
+        "/tmp/ipc.sock".into(),
+        None,
+        "dQw4w9WgXcQ",
+        &mut cache,
+    );
+    assert_eq!(rc_no, 0);
+    assert_eq!(
+        sys_proxy_disabled.calls.load(Ordering::SeqCst),
+        0,
+        "--no-proxy 时不得调用 SystemProxy"
+    );
+    let ytdlp_argv_no: Vec<String> = fs::read_to_string(&ytdlp_argv_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(!ytdlp_argv_no
+        .iter()
+        .any(|a| a == "--proxy" || a.starts_with("--proxy=")));
+    let mpv_argv_no: Vec<String> = fs::read_to_string(&mpv_argv_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(!mpv_argv_no.iter().any(|a| a.starts_with("--http-proxy=")));
 }

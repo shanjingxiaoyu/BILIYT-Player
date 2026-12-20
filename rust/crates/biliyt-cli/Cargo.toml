@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 biliyt-core = { path = "../biliyt-core" }
 biliyt-net = { path = "../biliyt-net" }
+biliyt-platform = { path = "../biliyt-platform" }
+biliyt-runtime = { path = "../biliyt-runtime" }

@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-biliyt-cli = { path = "../biliyt-cli" }
 biliyt-core = { path = "../biliyt-core" }
 biliyt-platform = { path = "../biliyt-platform" }
+biliyt-runtime = { path = "../biliyt-runtime" }
 biliyt-net = { path = "../biliyt-net" }
 eframe.workspace = true
 jiff.workspace = true

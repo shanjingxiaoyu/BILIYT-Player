@@ -133,7 +133,10 @@ check-deps 选项:
     )
 }
 
-fn take_value<'a>(flag: &str, iter: &mut impl Iterator<Item = &'a str>) -> Result<String, CliError> {
+fn take_value<'a>(
+    flag: &str,
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<String, CliError> {
     let val = iter
         .next()
         .ok_or_else(|| CliError(format!("选项 {flag} 缺少参数值")))?;
@@ -166,7 +169,9 @@ fn next_val<'a>(
 pub fn parse_args<S: AsRef<str>>(raw_args: &[S]) -> Result<Command, CliError> {
     let args: Vec<&str> = raw_args.iter().map(AsRef::as_ref).collect();
     let Some((&first, rest)) = args.split_first() else {
-        return Err(CliError("缺少子命令。运行 biliyt-cli --help 查看用法。".into()));
+        return Err(CliError(
+            "缺少子命令。运行 biliyt-cli --help 查看用法。".into(),
+        ));
     };
 
     match first {
@@ -229,12 +234,16 @@ fn parse_play(args: &[&str]) -> Result<Command, CliError> {
         } else if url.is_none() {
             url = Some(arg.to_string());
         } else {
-            return Err(CliError(format!("play 只接受一个 URL 参数，多余参数: {arg}")));
+            return Err(CliError(format!(
+                "play 只接受一个 URL 参数，多余参数: {arg}"
+            )));
         }
     }
 
     let Some(u) = url.filter(|s| !s.trim().is_empty()) else {
-        return Err(CliError("play 缺少 <url> 参数。用法: biliyt-cli play <url>".into()));
+        return Err(CliError(
+            "play 缺少 <url> 参数。用法: biliyt-cli play <url>".into(),
+        ));
     };
     out.url = u;
     Ok(Command::Play(out))
@@ -263,9 +272,9 @@ fn parse_login(args: &[&str]) -> Result<Command, CliError> {
             }
             "--poll-interval-ms" => {
                 let raw = next_val(flag, inline, &mut iter)?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("--poll-interval-ms 必须是非负整数毫秒: {raw}")))?;
+                let ms: u64 = raw.parse().map_err(|_| {
+                    CliError(format!("--poll-interval-ms 必须是非负整数毫秒: {raw}"))
+                })?;
                 out.poll_interval_ms = ms;
             }
             _ => return Err(CliError(format!("login 未知选项: {arg}"))),
