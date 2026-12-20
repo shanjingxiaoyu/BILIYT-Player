@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic",
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "YouTube direct mode (header CRLF/comma/hop-by-hop sanitization, subs, audio, proxy), YouTube ytdl_hook fallback mode (dynamic format, proxy, android), security redlines, and early mpv exit error-line filtering",
+  "yt_direct_cases": [
+    {
+      "name": "yt_direct_release_silent_header_sanitization_and_subs",
+      "note": "Frozen release mode: strips CRLF, splits User-Agent (preserving commas in UA), drops hop-by-hop (Host/Range/Content-Length/Accept-Encoding) and comma headers (Accept-Language), keeps safe headers, adds audio + 2 subs + proxy + lua, NO --cookies-file, NO --log-file",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/yt_video",
+        "title": "YouTube 4K HDR",
+        "audio_url": "https://cdn.example/yt_opus",
+        "http_proxy": "http://127.0.0.1:7890",
+        "http_headers": [
+          ["User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)\r\nEvil"],
+          ["Host", "rr1.googlevideo.com"],
+          ["Range", "bytes=0-1023"],
+          ["Content-Length", "999"],
+          ["Accept-Encoding", "gzip, deflate, br"],
+          ["Accept-Language", "en-US,en;q=0.9"],
+          ["Accept", "*/*\r\n"],
+          ["X-Custom", "clean\nvalue"],
+          ["", "empty-key-dropped"]
+        ],
+        "sub_urls": [
+          "https://cdn.example/sub_zh.vtt",
+          "",
+          "https://cdn.example/sub_en.vtt"
+        ],
+        "frozen": true,
+        "env_log": null,
+        "lua_script_exists": true
+      },
+      "expected": {
+        "must_contain_exact": [
+          "mpv-portable/mpv.exe",
+          "https://cdn.example/yt_video",
+          "--force-media-title=YouTube 4K HDR",
+          "--input-ipc-server=\\\\.\\pipe\\bili-mpv-ipc",
+          "--http-proxy=http://127.0.0.1:7890",
+          "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)Evil",
+          "--http-header-fields=Accept: */*,X-Custom: cleanvalue",
+          "--audio-file=https://cdn.example/yt_opus",
+          "--sub-file=https://cdn.example/sub_zh.vtt",
+          "--sub-file=https://cdn.example/sub_en.vtt"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir=",
+          "--script="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--log-file",
+          "Host:",
+          "Range:",
+          "Content-Length:",
+          "Accept-Encoding:",
+          "Accept-Language:",
+          "\r",
+          "\n",
+          "--ytdl-format"
+        ],
+        "has_log_file": false,
+        "has_lua_script": true
+      }
+    },
+    {
+      "name": "yt_direct_dev_mode_no_proxy_no_audio_no_subs",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://cdn.example/yt_muxed",
+        "title": "YT Muxed Dev",
+        "audio_url": null,
+        "http_proxy": null,
+        "http_headers": [],
+        "sub_urls": [],
+        "frozen": false,
+        "env_log": null,
+        "lua_script_exists": false
+      },
+      "expected": {
+        "must_contain_exact": [
+          "mpv-portable/mpv.exe",
+          "https://cdn.example/yt_muxed",
+          "--force-media-title=YT Muxed Dev",
+          "--input-ipc-server=\\\\.\\pipe\\bili-mpv-ipc"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir=",
+          "--log-file="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--http-proxy=",
+          "--user-agent=",
+          "--http-header-fields=",
+          "--audio-file=",
+          "--sub-file=",
+          "--script="
+        ],
+        "has_log_file": true,
+        "has_lua_script": false
+      }
+    }
+  ],
+  "yt_fallback_cases": [
+    {
+      "name": "yt_fallback_release_silent_dual_proxy_dynamic_format",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://www.youtube.com/watch?v=53SxFKpbKDE",
+        "title": "Sky News Live",
+        "http_proxy": "http://127.0.0.1:7890",
+        "ytdlp_proxy": "socks5://127.0.0.1:1080",
+        "ytdl_format": "bestvideo[width<=1920][height<=1920][vcodec^=av01]+bestaudio[acodec^=opus]/best",
+        "force_android": false,
+        "frozen": true,
+        "env_log": null,
+        "lua_script_exists": true
+      },
+      "expected": {
+        "must_contain_exact": [
+          "mpv-portable/mpv.exe",
+          "https://www.youtube.com/watch?v=53SxFKpbKDE",
+          "--force-media-title=Sky News Live",
+          "--input-ipc-server=\\\\.\\pipe\\bili-mpv-ipc",
+          "--http-proxy=http://127.0.0.1:7890",
+          "--ytdl-format=bestvideo[width<=1920][height<=1920][vcodec^=av01]+bestaudio[acodec^=opus]/best",
+          "--ytdl-raw-options=socket-timeout=8,proxy=socks5://127.0.0.1:1080"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir=",
+          "--script=",
+          "--script-opts=ytdl_hook-ytdl_path="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--log-file",
+          "player_client=android"
+        ],
+        "has_log_file": false,
+        "has_lua_script": true
+      }
+    },
+    {
+      "name": "yt_fallback_release_silent_force_android_no_proxy",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "title": "Throttled Fallback",
+        "http_proxy": null,
+        "ytdlp_proxy": null,
+        "ytdl_format": "bestvideo[width<=1920][height<=1920]+bestaudio/best",
+        "force_android": true,
+        "frozen": true,
+        "env_log": null,
+        "lua_script_exists": false
+      },
+      "expected": {
+        "must_contain_exact": [
+          "--ytdl-format=bestvideo[width<=1920][height<=1920]+bestaudio/best",
+          "--ytdl-raw-options=socket-timeout=8,extractor-args=youtube:player_client=android"
+        ],
+        "must_contain_prefixes": [
+          "--config-dir=",
+          "--script-opts=ytdl_hook-ytdl_path="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file",
+          "--log-file",
+          "--http-proxy=",
+          "--script="
+        ],
+        "has_log_file": false,
+        "has_lua_script": false
+      }
+    },
+    {
+      "name": "yt_fallback_dev_mode_with_log_and_android_and_proxy",
+      "input": {
+        "player_path": "mpv-portable/mpv.exe",
+        "video_url": "https://youtu.be/dQw4w9WgXcQ",
+        "title": "Dev Fallback",
+        "http_proxy": "http://127.0.0.1:7890",
+        "ytdlp_proxy": "http://127.0.0.1:7890",
+        "ytdl_format": "bestvideo[width<=3840][height<=3840]+bestaudio/best",
+        "force_android": true,
+        "frozen": false,
+        "env_log": null,
+        "lua_script_exists": true
+      },
+      "expected": {
+        "must_contain_exact": [
+          "--http-proxy=http://127.0.0.1:7890",
+          "--ytdl-raw-options=socket-timeout=8,proxy=http://127.0.0.1:7890,extractor-args=youtube:player_client=android"
+        ],
+        "must_contain_prefixes": [
+          "--log-file=",
+          "--script=",
+          "--script-opts=ytdl_hook-ytdl_path="
+        ],
+        "must_not_contain_substrings": [
+          "--cookies-file",
+          "cookies-file"
+        ],
+        "has_log_file": true,
+        "has_lua_script": true
+      }
+    }
+  ],
+  "early_exit_filter_cases": [
+    {
+      "name": "ytdl_hook_early_failure_extracts_error_lines",
+      "input": {
+        "lines": [
+          "Playing: https://www.youtube.com/watch?v=rFZHOHl-L8A",
+          "V: 00:00:00 / 00:00:00",
+          "AV: 00:00:01 / 00:00:00",
+          "A: 00:00:01 / 00:00:00",
+          "[ytdl_hook] ERROR: [youtube] rFZHOHl-L8A: Sign in to confirm you're not a bot.",
+          "[ytdl_hook] youtube-dl failed: unexpected error occurred",
+          "Failed to recognize file format."
+        ],
+        "exit_code": 2,
+        "elapsed_secs": 4.2
+      },
+      "expected": {
+        "reported": true,
+        "code_str": "2",
+        "summary": "[ytdl_hook] ERROR: [youtube] rFZHOHl-L8A: Sign in to confirm you're not a bot.\n        Failed to recognize file format."
+      }
+    },
+    {
+      "name": "normal_exit_zero_not_reported",
+      "input": {
+        "lines": ["ERROR: something"],
+        "exit_code": 0,
+        "elapsed_secs": 2.0
+      },
+      "expected": {
+        "reported": false,
+        "code_str": null,
+        "summary": null
+      }
+    },
+    {
+      "name": "after_30s_window_not_reported",
+      "input": {
+        "lines": ["ERROR: late failure"],
+        "exit_code": 2,
+        "elapsed_secs": 30.0
+      },
+      "expected": {
+        "reported": false,
+        "code_str": null,
+        "summary": null
+      }
+    },
+    {
+      "name": "vo_initialized_without_errors_not_reported",
+      "input": {
+        "lines": [
+          "Playing: https://cdn.example/v",
+          "VO: [gpu-next] 1920x1080 nv12",
+          "Exiting... (Quit)"
+        ],
+        "exit_code": 1,
+        "elapsed_secs": 8.0
+      },
+      "expected": {
+        "reported": false,
+        "code_str": null,
+        "summary": null
+      }
+    },
+    {
+      "name": "vo_initialized_with_error_line_still_reported",
+      "input": {
+        "lines": [
+          "VO: [gpu-next] 1920x1080 nv12",
+          "Error decoding audio stream"
+        ],
+        "exit_code": 1,
+        "elapsed_secs": 8.0
+      },
+      "expected": {
+        "reported": true,
+        "code_str": "1",
+        "summary": "Error decoding audio stream"
+      }
+    },
+    {
+      "name": "win32_hex_exit_code_and_tail_fallback",
+      "input": {
+        "lines": [
+          "line1",
+          "line2",
+          "line3",
+          "line4"
+        ],
+        "exit_code": 3221225477,
+        "elapsed_secs": 1.0
+      },
+      "expected": {
+        "reported": true,
+        "code_str": "0xC0000005",
+        "summary": "line2\n        line3\n        line4"
+      }
+    }
+  ]
+}

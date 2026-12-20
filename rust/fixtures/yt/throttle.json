@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic",
+  "baseline_diff_ref": "DIFF-4",
+  "note": "SYNTHETIC FIXTURE: 403 CDN throttle did not trigger during T03 real capture (real capture observed HTTP 206 non-throttled). Cases freeze Python _yt_is_throttled / resolve_yt_play throttle cache & range semantics.",
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "YouTube CDN throttle detection (only 403=throttled, only 2xx=cache not-throttled, 416/5xx/0/<4MB/missing filesize never cached) and 30-min proxy-scoped TTL cache",
+  "range_plan_cases": [
+    {
+      "name": "exact_4mib_boundary_probes",
+      "input": { "url": "https://cdn.example/v4m", "filesize": 4194304, "filesize_approx": null },
+      "expected": { "should_probe": true, "start": 2097152, "end": 3145727 }
+    },
+    {
+      "name": "below_4mib_skips_probe_no_cache",
+      "input": { "url": "https://cdn.example/vsmall", "filesize": 4194303, "filesize_approx": null },
+      "expected": { "should_probe": false, "start": null, "end": null }
+    },
+    {
+      "name": "zero_filesize_falls_back_to_approx",
+      "input": { "url": "https://cdn.example/vapprox", "filesize": 0, "filesize_approx": 10000000 },
+      "expected": { "should_probe": true, "start": 5000000, "end": 6048575 }
+    },
+    {
+      "name": "missing_filesize_and_approx_skips_no_cache",
+      "input": { "url": "https://cdn.example/vnosize", "filesize": null, "filesize_approx": null },
+      "expected": { "should_probe": false, "start": null, "end": null }
+    },
+    {
+      "name": "missing_url_skips_no_cache",
+      "input": { "url": null, "filesize": 20000000, "filesize_approx": null },
+      "expected": { "should_probe": false, "start": null, "end": null }
+    }
+  ],
+  "status_decision_cases": [
+    { "name": "http_403_throttled_and_cached",     "status": 403, "expected": { "throttled": true,  "cached": true } },
+    { "name": "http_200_ok_cached_not_throttled",  "status": 200, "expected": { "throttled": false, "cached": true } },
+    { "name": "http_206_partial_cached_not_throttled", "status": 206, "expected": { "throttled": false, "cached": true } },
+    { "name": "http_299_2xx_upper_cached",         "status": 299, "expected": { "throttled": false, "cached": true } },
+    { "name": "http_0_net_error_not_cached",       "status": 0,   "expected": { "throttled": false, "cached": false } },
+    { "name": "http_416_range_err_not_cached",     "status": 416, "expected": { "throttled": false, "cached": false } },
+    { "name": "http_404_not_cached",               "status": 404, "expected": { "throttled": false, "cached": false } },
+    { "name": "http_500_server_err_not_cached",    "status": 500, "expected": { "throttled": false, "cached": false } },
+    { "name": "http_503_unavailable_not_cached",   "status": 503, "expected": { "throttled": false, "cached": false } },
+    { "name": "http_302_redirect_not_cached",      "status": 302, "expected": { "throttled": false, "cached": false } }
+  ],
+  "cache_sequences": [
+    {
+      "name": "403_caches_within_ttl_and_isolates_by_proxy",
+      "steps": [
+        {
+          "time": 1000.0,
+          "ytdlp_proxy": "http://127.0.0.1:7890",
+          "probe_proxy": "http://127.0.0.1:7890",
+          "filesize": 10485760,
+          "probe_status": 403,
+          "expected_throttled": true,
+          "expected_probe_called": true
+        },
+        {
+          "time": 2799.0,
+          "ytdlp_proxy": "http://127.0.0.1:7890",
+          "probe_proxy": "http://127.0.0.1:7890",
+          "filesize": 10485760,
+          "probe_status": 206,
+          "expected_throttled": true,
+          "expected_probe_called": false
+        },
+        {
+          "time": 2799.5,
+          "ytdlp_proxy": "socks5://127.0.0.1:1080",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 206,
+          "expected_throttled": false,
+          "expected_probe_called": true
+        },
+        {
+          "time": 4600.0,
+          "ytdlp_proxy": "socks5://127.0.0.1:1080",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 403,
+          "expected_throttled": true,
+          "expected_probe_called": true
+        }
+      ]
+    },
+    {
+      "name": "inconclusive_and_small_file_never_populate_cache",
+      "steps": [
+        {
+          "time": 100.0,
+          "ytdlp_proxy": "",
+          "probe_proxy": "",
+          "filesize": 2097152,
+          "probe_status": 206,
+          "expected_throttled": false,
+          "expected_probe_called": false
+        },
+        {
+          "time": 110.0,
+          "ytdlp_proxy": "",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 416,
+          "expected_throttled": false,
+          "expected_probe_called": true
+        },
+        {
+          "time": 120.0,
+          "ytdlp_proxy": "",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 500,
+          "expected_throttled": false,
+          "expected_probe_called": true
+        },
+        {
+          "time": 130.0,
+          "ytdlp_proxy": "",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 0,
+          "expected_throttled": false,
+          "expected_probe_called": true
+        },
+        {
+          "time": 140.0,
+          "ytdlp_proxy": "",
+          "probe_proxy": "",
+          "filesize": 10485760,
+          "probe_status": 403,
+          "expected_throttled": true,
+          "expected_probe_called": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,316 @@
+{
+  "schema_version": 1,
+  "origin": "real_t03_samples_with_deterministic_placeholder_urls",
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "baseline_diff_doc": "rust/fixtures/yt/BASELINE_DIFF.md",
+  "description": "Real T03 yt-dlp -J samples (raw/*.json, URLs redacted on capture and hydrated deterministically as https://cdn.example/{id}/{format_id}[.m3u8] and https://cdn.example/{id}/sub/{lang}/{idx}.{ext} at test load time)",
+  "hydration_rule": {
+    "format_url": "https://cdn.example/{id}/{format_id}{'.m3u8' if 'm3u8' in protocol else ''}",
+    "subtitle_url": "https://cdn.example/{id}/sub/{lang}/{idx}.{ext}"
+  },
+  "baseline_diff_pins": [
+    {
+      "id": "DIFF-1",
+      "summary": "4K HDR AV1 (701: 24632.098*1.35=33253.3) beats VP9.2 (337: 28894.277*1.15=33228.4) by only ~25kbps; float/round(eff_br,1) parity pinned.",
+      "case_name": "lxb_hdr_4k_av1_narrow_win_over_vp92"
+    },
+    {
+      "id": "DIFF-2",
+      "summary": "https direct stream beats higher-bitrate same-tier m3u8_native HLS (baseline behavior frozen pending post-T14 decision).",
+      "case_name": "rick_1080p_av1_https_over_hls_and_h264_over_av1"
+    },
+    {
+      "id": "DIFF-3",
+      "summary": "Real vertical ladder has unexpected 608x1080 rung labeled 480p (itags 779/780/787/788); numeric short-side selection pinned.",
+      "case_name": "shorts_vertical_640p_picks_nonstandard_608x1080"
+    },
+    {
+      "id": "DIFF-4",
+      "summary": "403 CDN throttle did not trigger in T03 real capture (HTTP 206 observed); covered by synthetic fixture throttle.json.",
+      "case_name": "see_throttle_json_synthetic"
+    }
+  ],
+  "profiles": {
+    "1080p_av1":   { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "2k_av1":      { "max_height": 1440, "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "4k_av1":      { "max_height": 2160, "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "4k_av1_30hz": { "max_height": 2160, "refresh_hz": 30, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "2k_vp9":      { "max_height": 1440, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": true,  "codec_weights": { "vp9": 3, "avc": 2, "av1": 0 } },
+    "1080p_old":   { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": false, "codec_weights": { "avc": 3, "vp9": 1, "av1": 0 } },
+    "720p_av1":    { "max_height": 720,  "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "640p_av1":    { "max_height": 640,  "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } }
+  },
+  "cases": [
+    {
+      "name": "rick_1080p_av1_https_over_hls_and_h264_over_av1",
+      "raw_file": "raw/dQw4w9WgXcQ.json",
+      "profile": "1080p_av1",
+      "baseline_diff_ref": "DIFF-2",
+      "note": "Effective bitrate priority: H.264 137 (3038kbps https) beats AV1 399 (1142*1.35=1541.7) and VP9 248 (1158*1.15=1332); https also beats HLS 4688kbps. Raw stripped automatic_captions so only en manual subtitle remains.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
+        "video_format_id": "137",
+        "video_url": "https://cdn.example/dQw4w9WgXcQ/137",
+        "audio_url": "https://cdn.example/dQw4w9WgXcQ/251",
+        "vdesc": "H.264 1080p 3038kbps (itag=137)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": ["https://cdn.example/dQw4w9WgXcQ/sub/en/6.vtt"]
+      }
+    },
+    {
+      "name": "rick_2k_av1_picks_vp9_271",
+      "raw_file": "raw/dQw4w9WgXcQ.json",
+      "profile": "2k_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
+        "video_format_id": "271",
+        "video_url": "https://cdn.example/dQw4w9WgXcQ/271",
+        "audio_url": "https://cdn.example/dQw4w9WgXcQ/251",
+        "vdesc": "VP9 1440p 5674kbps (itag=271)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": ["https://cdn.example/dQw4w9WgXcQ/sub/en/6.vtt"]
+      }
+    },
+    {
+      "name": "rick_4k_av1_picks_vp9_313",
+      "raw_file": "raw/dQw4w9WgXcQ.json",
+      "profile": "4k_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)",
+        "video_format_id": "313",
+        "video_url": "https://cdn.example/dQw4w9WgXcQ/313",
+        "audio_url": "https://cdn.example/dQw4w9WgXcQ/251",
+        "vdesc": "VP9 2160p 13466kbps (itag=313)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": ["https://cdn.example/dQw4w9WgXcQ/sub/en/6.vtt"]
+      }
+    },
+    {
+      "name": "mrbeast_multilang_original_audio_and_2_subs",
+      "raw_file": "raw/0e3GPea1Tyg.json",
+      "profile": "1080p_av1",
+      "baseline_diff_ref": "DIFF-2",
+      "note": "24 languages / 120 audio tracks: en-US original (default) 251-23 (125.3kbps, lang_pref=10) beats higher-bitrate dubbed tracks (e.g. Indonesian 134.4kbps). Video picks https 137 (3046kbps) over HLS 4700kbps. 2 manual subs picked (zh-Hans + en).",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "$456,000 Squid Game In Real Life!",
+        "video_format_id": "137",
+        "video_url": "https://cdn.example/0e3GPea1Tyg/137",
+        "audio_url": "https://cdn.example/0e3GPea1Tyg/251-23",
+        "vdesc": "H.264 1080p 3046kbps (itag=137)",
+        "adesc": "Opus 125kbps [en-US]",
+        "sub_urls": [
+          "https://cdn.example/0e3GPea1Tyg/sub/zh-Hans/6.vtt",
+          "https://cdn.example/0e3GPea1Tyg/sub/en/6.vtt"
+        ]
+      }
+    },
+    {
+      "name": "mrbeast_4k_av1_stays_at_max_available_1080p",
+      "raw_file": "raw/0e3GPea1Tyg.json",
+      "profile": "4k_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "$456,000 Squid Game In Real Life!",
+        "video_format_id": "137",
+        "video_url": "https://cdn.example/0e3GPea1Tyg/137",
+        "audio_url": "https://cdn.example/0e3GPea1Tyg/251-23",
+        "vdesc": "H.264 1080p 3046kbps (itag=137)",
+        "adesc": "Opus 125kbps [en-US]",
+        "sub_urls": [
+          "https://cdn.example/0e3GPea1Tyg/sub/zh-Hans/6.vtt",
+          "https://cdn.example/0e3GPea1Tyg/sub/en/6.vtt"
+        ]
+      }
+    },
+    {
+      "name": "mrbeast_720p_av1_picks_vp9_247",
+      "raw_file": "raw/0e3GPea1Tyg.json",
+      "profile": "720p_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "$456,000 Squid Game In Real Life!",
+        "video_format_id": "247",
+        "video_url": "https://cdn.example/0e3GPea1Tyg/247",
+        "audio_url": "https://cdn.example/0e3GPea1Tyg/251-23",
+        "vdesc": "VP9 720p 1123kbps (itag=247)",
+        "adesc": "Opus 125kbps [en-US]",
+        "sub_urls": [
+          "https://cdn.example/0e3GPea1Tyg/sub/zh-Hans/6.vtt",
+          "https://cdn.example/0e3GPea1Tyg/sub/en/6.vtt"
+        ]
+      }
+    },
+    {
+      "name": "lxb_hdr_1080p_av1_picks_vp9_hdr_335_and_non_drc_251",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "1080p_av1",
+      "baseline_diff_ref": "DIFF-2",
+      "note": "HDR+60fps activated: VP9.2 335 (6691*1.15=7695.0) beats AV1 HDR 699 (5102*1.35=6887.3) and SDR H.264 299; https 6691 beats HLS 8048. Audio picks non-DRC 251 (132.567) over 251-drc (132.7).",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "335",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/335",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "VP9 1080p60fps HDR 6691kbps (itag=335)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "lxb_hdr_2k_av1_picks_av1_hdr_700",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "2k_av1",
+      "note": "2K HDR: AV1 700 (13983.203*1.35=18877.3) narrowly beats VP9.2 336 (16219.428*1.15=18652.3).",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "700",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/700",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "AV1 1440p60fps HDR 13983kbps (itag=700)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "lxb_hdr_4k_av1_narrow_win_over_vp92",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "4k_av1",
+      "baseline_diff_ref": "DIFF-1",
+      "note": "CRITICAL DIFF-1 PIN: 4K HDR AV1 701 (24632.098*1.35=33253.3) beats VP9.2 337 (28894.277*1.15=33228.4) by only 24.9kbps.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "701",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/701",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "AV1 2160p60fps HDR 24632kbps (itag=701)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "lxb_hdr_4k_av1_30hz_still_picks_701",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "4k_av1_30hz",
+      "note": "HDR ladder only has 60fps so 30Hz screen still selects 701; 30Hz HFR suppression is verified separately in pick_synthetic.json.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "701",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/701",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "AV1 2160p60fps HDR 24632kbps (itag=701)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "lxb_hdr_2k_vp9_avoids_av1_softdec",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "2k_vp9",
+      "note": "No AV1 hwdec: filters out >=1080p AV1 (700) and picks VP9.2 HDR 336.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "336",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/336",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "VP9 1440p60fps HDR 16219kbps (itag=336)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "lxb_hdr_1080p_old_gpu_protects_with_h264_299",
+      "raw_file": "raw/LXb3EKWsInQ.json",
+      "profile": "1080p_old",
+      "note": "No VP9 hwdec: locks to H.264 1080p60 SDR 299 so HDR VP9.2 (335) does not hijack software decode.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "COSTA RICA IN 4K 60fps HDR (ULTRA HD)",
+        "video_format_id": "299",
+        "video_url": "https://cdn.example/LXb3EKWsInQ/299",
+        "audio_url": "https://cdn.example/LXb3EKWsInQ/251",
+        "vdesc": "H.264 1080p60fps 4231kbps (itag=299)",
+        "adesc": "Opus 133kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "shorts_vertical_1080p_allows_1080x1920_and_non_drc",
+      "raw_file": "raw/CF2CI4xbUxw.json",
+      "profile": "1080p_av1",
+      "baseline_diff_ref": "DIFF-2",
+      "note": "Short side 1080 allowed on 1080p ceiling; vdesc formats portrait as 1080x1920; https 468kbps beats HLS 1470kbps; non-DRC 251 beats 251-drc.",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "yt-dlp M3U8: One 404, 60 Frames Gone #Shorts",
+        "video_format_id": "137",
+        "video_url": "https://cdn.example/CF2CI4xbUxw/137",
+        "audio_url": "https://cdn.example/CF2CI4xbUxw/251",
+        "vdesc": "H.264 1080x1920 468kbps (itag=137)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "shorts_vertical_720p_picks_720x1280",
+      "raw_file": "raw/CF2CI4xbUxw.json",
+      "profile": "720p_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "yt-dlp M3U8: One 404, 60 Frames Gone #Shorts",
+        "video_format_id": "136",
+        "video_url": "https://cdn.example/CF2CI4xbUxw/136",
+        "audio_url": "https://cdn.example/CF2CI4xbUxw/251",
+        "vdesc": "H.264 720x1280 262kbps (itag=136)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "shorts_vertical_640p_picks_nonstandard_608x1080",
+      "raw_file": "raw/CF2CI4xbUxw.json",
+      "profile": "640p_av1",
+      "baseline_diff_ref": "DIFF-3",
+      "note": "Exercises real non-standard 608x1080 rung (labeled 480p): AV1 788 (118.021*1.35=159.3) beats VP9 780 (120.027*1.15=138.0).",
+      "expected": {
+        "fallback_ytdl": false,
+        "title": "yt-dlp M3U8: One 404, 60 Frames Gone #Shorts",
+        "video_format_id": "788",
+        "video_url": "https://cdn.example/CF2CI4xbUxw/788",
+        "audio_url": "https://cdn.example/CF2CI4xbUxw/251",
+        "vdesc": "AV1 608x1080 118kbps (itag=788)",
+        "adesc": "Opus 129kbps [en]",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "sky_news_live_fallback_1080p_av1",
+      "raw_file": "raw/53SxFKpbKDE.json",
+      "profile": "1080p_av1",
+      "note": "Real live stream (is_live=True, live_status='is_live') falls back to ytdl_hook.",
+      "expected": {
+        "fallback_ytdl": true,
+        "reason": "直播流走 ytdl_hook",
+        "title": "Watch Sky News live 2026-12-20 14:32"
+      }
+    },
+    {
+      "name": "sky_news_live_fallback_1080p_old",
+      "raw_file": "raw/53SxFKpbKDE.json",
+      "profile": "1080p_old",
+      "expected": {
+        "fallback_ytdl": true,
+        "reason": "直播流走 ytdl_hook",
+        "title": "Watch Sky News live 2026-12-20 14:32"
+      }
+    }
+  ]
+}

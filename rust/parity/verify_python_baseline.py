@@ -819,6 +819,349 @@ def verify_common_launch_bili(r: Runner) -> None:
         r.check_eq(cat, f"{name}/has_audio_file", any(a.startswith("--audio-file=") for a in cmd), exp["has_audio_file"])
 
 
+def _hydrate_raw_yt_info(info: dict) -> dict:
+    """Hydrate deterministic placeholder URLs into redacted raw/*.json in memory."""
+    vid = info.get("id", "vid")
+    for idx, f in enumerate(info.get("formats") or []):
+        if isinstance(f, dict) and not f.get("url"):
+            fid = f.get("format_id") or str(idx)
+            proto = str(f.get("protocol") or "").lower()
+            suffix = ".m3u8" if "m3u8" in proto else ""
+            f["url"] = f"https://cdn.example/{vid}/{fid}{suffix}"
+    for lang, tracks in (info.get("subtitles") or {}).items():
+        if isinstance(tracks, list):
+            for idx, t in enumerate(tracks):
+                if isinstance(t, dict) and not t.get("url"):
+                    ext = t.get("ext") or "vtt"
+                    t["url"] = f"https://cdn.example/{vid}/sub/{lang}/{idx}.{ext}"
+    return info
+
+
+def verify_yt_device_profile(r: Runner) -> None:
+    cat = "yt/device_profile"
+    doc = _load_json("yt/device_profile.json")
+
+    for case in doc["gpu_classify_cases"]:
+        got = list(bcd._classify_gpu_hwdec(case["gpus"]))
+        r.check_eq(cat, f"gpu/{case['name']}", got, case["expected"])
+
+    for case in doc["virtual_gpu_filter_cases"]:
+        filtered = [
+            g for g in case["raw_gpus"]
+            if not any(kw in g.lower() for kw in bcd._VIRTUAL_GPU_KEYWORDS)
+        ]
+        r.check_eq(cat, f"vgpu/{case['name']}/list", filtered, case["expected_physical"])
+        r.check_eq(cat, f"vgpu/{case['name']}/hwdec", list(bcd._classify_gpu_hwdec(filtered)), case["expected_hwdec"])
+
+    orig_profile = bcd._DEVICE_PROFILE
+    try:
+        for case in doc["profile_tier_cases"]:
+            name = case["name"]
+            exp = case["expected"]
+            with patch.object(bcd, "_detect_display_info", return_value=(case["width"], case["height"], case["refresh_hz"])), \
+                 patch.object(bcd, "_detect_gpu_names", return_value=list(case["gpus"])):
+                prof = bcd.detect_device_profile(force_refresh=True)
+            r.check_eq(
+                cat,
+                f"profile/{name}",
+                {
+                    "max_height": prof["max_height"],
+                    "tier": prof["tier"],
+                    "av1_hwdec": prof["av1_hwdec"],
+                    "vp9_hwdec": prof["vp9_hwdec"],
+                    "codec_weights": prof["codec_weights"],
+                    "summary": prof["summary"],
+                },
+                exp,
+            )
+    finally:
+        bcd._DEVICE_PROFILE = orig_profile
+
+    for case in doc["ytdl_format_cases"]:
+        got = bcd.build_ytdl_format(case["profile"])
+        r.check_eq(cat, f"ytdl_fmt/{case['name']}", got, case["expected"])
+
+
+def _assert_yt_pick_case(r: Runner, cat: str, name: str, got: dict, exp: dict) -> None:
+    r.check_eq(cat, f"{name}/fallback", bool(got.get("fallback_ytdl")), exp["fallback_ytdl"])
+    if exp["fallback_ytdl"]:
+        r.check_eq(cat, f"{name}/reason", got.get("reason"), exp["reason"])
+        r.check_eq(cat, f"{name}/title", got.get("title"), exp["title"])
+    else:
+        if "title" in exp:
+            r.check_eq(cat, f"{name}/title", got.get("title"), exp["title"])
+        if "video_format_id" in exp:
+            r.check_eq(cat, f"{name}/format_id", (got.get("video_fmt") or {}).get("format_id"), exp["video_format_id"])
+        r.check_eq(cat, f"{name}/video_url", got.get("video_url"), exp["video_url"])
+        r.check_eq(cat, f"{name}/audio_url", got.get("audio_url"), exp["audio_url"])
+        r.check_eq(cat, f"{name}/vdesc", got.get("vdesc"), exp["vdesc"])
+        r.check_eq(cat, f"{name}/adesc", got.get("adesc"), exp["adesc"])
+        r.check_eq(cat, f"{name}/sub_urls", got.get("sub_urls"), exp["sub_urls"])
+        if "http_headers" in exp:
+            r.check_eq(cat, f"{name}/http_headers", got.get("http_headers"), exp["http_headers"])
+
+
+def verify_yt_pick_real(r: Runner) -> None:
+    cat = "yt/pick_real"
+    doc = _load_json("yt/pick_real.json")
+    profiles = doc["profiles"]
+    raw_cache: dict[str, dict] = {}
+
+    for case in doc["cases"]:
+        raw_rel = case["raw_file"]
+        if raw_rel not in raw_cache:
+            raw_cache[raw_rel] = _hydrate_raw_yt_info(_load_json(f"yt/{raw_rel}"))
+        info = raw_cache[raw_rel]
+        prof = profiles[case["profile"]]
+        got = bcd.pick_yt_streams(info, prof)
+        _assert_yt_pick_case(r, cat, case["name"], got, case["expected"])
+
+    # Explicit BASELINE_DIFF.md invariant assertions
+    lxb = raw_cache["raw/LXb3EKWsInQ.json"]
+    f701 = next(f for f in lxb["formats"] if f.get("format_id") == "701")
+    f337 = next(f for f in lxb["formats"] if f.get("format_id") == "337")
+    eff_701 = round(float(f701["vbr"]) * 1.35, 1)
+    eff_337 = round(float(f337["vbr"]) * 1.15, 1)
+    r.check(
+        cat,
+        "baseline_diff/DIFF-1_4k_av1_narrow_margin_25kbps",
+        eff_701 > eff_337 and 20.0 <= (eff_701 - eff_337) <= 30.0,
+        f"eff_701={eff_701}, eff_337={eff_337}",
+    )
+
+    shorts = raw_cache["raw/CF2CI4xbUxw.json"]
+    has_608 = any(f.get("width") == 608 and f.get("height") == 1080 for f in shorts["formats"])
+    r.check(cat, "baseline_diff/DIFF-3_real_608x1080_rung_present", has_608, "missing 608x1080 in CF2CI4xbUxw")
+
+
+def verify_yt_pick_synthetic(r: Runner) -> None:
+    cat = "yt/pick_synthetic"
+    doc = _load_json("yt/pick_synthetic.json")
+    profiles = doc["profiles"]
+    sample_4k60 = doc["sample_4k60_info"]
+
+    for case in doc["cases"]:
+        info = sample_4k60 if case.get("use_sample_4k60") else case["info"]
+        prof = profiles[case["profile"]]
+        got = bcd.pick_yt_streams(info, prof)
+        _assert_yt_pick_case(r, cat, case["name"], got, case["expected"])
+
+
+def verify_yt_throttle(r: Runner) -> None:
+    cat = "yt/throttle"
+    doc = _load_json("yt/throttle.json")
+    r.check_eq(cat, "meta/origin_is_synthetic", doc.get("origin"), "synthetic")
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str, returncode: int = 0):
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = returncode
+
+    orig_cache = bcd._YT_THROTTLED
+    try:
+        for case in doc["range_plan_cases"]:
+            name = case["name"]
+            inp = case["input"]
+            exp = case["expected"]
+            bcd._YT_THROTTLED = None
+            probed: list[tuple[str, int, int]] = []
+
+            def fake_probe(url, start, end, _proxy, _headers=None):
+                probed.append((url, start, end))
+                return 206
+
+            payload = json.dumps({
+                "requested_formats": [{
+                    "vcodec": "vp9",
+                    "url": inp["url"],
+                    "filesize": inp["filesize"],
+                    "filesize_approx": inp["filesize_approx"],
+                }]
+            })
+            with patch.object(bcd, "_run_silent", return_value=_FakeCompleted(payload)), \
+                 patch.object(bcd, "_probe_url_range", side_effect=fake_probe), \
+                 patch.object(bcd, "build_ytdl_format", return_value="best"):
+                bcd._yt_is_throttled("yt-dlp.exe", "https://youtu.be/dQw4w9WgXcQ", "", "")
+
+            if exp["should_probe"]:
+                r.check_eq(cat, f"range/{name}", probed, [(inp["url"], exp["start"], exp["end"])])
+            else:
+                r.check_eq(cat, f"range/{name}/skipped", probed, [])
+                r.check_eq(cat, f"range/{name}/not_cached", bcd._YT_THROTTLED, None)
+
+        for case in doc["status_decision_cases"]:
+            name = case["name"]
+            exp = case["expected"]
+            bcd._YT_THROTTLED = None
+            payload = json.dumps({
+                "requested_formats": [{
+                    "vcodec": "vp9",
+                    "url": "https://cdn.example/v10m",
+                    "filesize": 10 * 1024 * 1024,
+                }]
+            })
+            with patch.object(bcd, "_run_silent", return_value=_FakeCompleted(payload)), \
+                 patch.object(bcd, "_probe_url_range", return_value=case["status"]), \
+                 patch.object(bcd, "build_ytdl_format", return_value="best"), \
+                 patch.object(bcd.time, "time", return_value=500.0):
+                got = bcd._yt_is_throttled("yt-dlp.exe", "https://youtu.be/dQw4w9WgXcQ", "", "")
+            r.check_eq(cat, f"status/{name}/throttled", got, exp["throttled"])
+            r.check_eq(cat, f"status/{name}/cached", bcd._YT_THROTTLED is not None, exp["cached"])
+
+        for seq in doc["cache_sequences"]:
+            sname = seq["name"]
+            bcd._YT_THROTTLED = None
+            for idx, step in enumerate(seq["steps"]):
+                called = [0]
+
+                def fake_probe(_url, _s, _e, _p, _h=None, st=step["probe_status"]):
+                    called[0] += 1
+                    return st
+
+                payload = json.dumps({
+                    "requested_formats": [{
+                        "vcodec": "vp9",
+                        "url": "https://cdn.example/vseq",
+                        "filesize": step["filesize"],
+                    }]
+                })
+                with patch.object(bcd, "_run_silent", return_value=_FakeCompleted(payload)), \
+                     patch.object(bcd, "_probe_url_range", side_effect=fake_probe), \
+                     patch.object(bcd, "build_ytdl_format", return_value="best"), \
+                     patch.object(bcd.time, "time", return_value=step["time"]):
+                    got = bcd._yt_is_throttled(
+                        "yt-dlp.exe",
+                        "https://youtu.be/dQw4w9WgXcQ",
+                        step["ytdlp_proxy"],
+                        step["probe_proxy"],
+                    )
+                r.check_eq(cat, f"seq/{sname}#{idx}/throttled", got, step["expected_throttled"])
+                r.check_eq(cat, f"seq/{sname}#{idx}/probed", called[0] > 0, step["expected_probe_called"])
+    finally:
+        bcd._YT_THROTTLED = orig_cache
+
+
+def verify_yt_launch(r: Runner) -> None:
+    cat = "yt/launch_yt"
+    doc = _load_json("yt/launch_yt.json")
+    orig_isfile = bcd.os.path.isfile
+    orig_env_log = os.environ.get("BILIYTPLAYER_LOG")
+
+    def _run_launch(inp: dict, *, direct: bool) -> list[str]:
+        captured: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, cmd, **_kw):
+                captured.append(list(cmd))
+                self.stdout = iter([])
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_isfile(p):
+            sp = str(p)
+            if sp.endswith("bili-ipc.lua"):
+                return inp["lua_script_exists"]
+            if sp.endswith("yt-dlp.exe"):
+                return True
+            return orig_isfile(p)
+
+        try:
+            if inp["env_log"] is None:
+                os.environ.pop("BILIYTPLAYER_LOG", None)
+            else:
+                os.environ["BILIYTPLAYER_LOG"] = inp["env_log"]
+
+            hdrs = dict(inp.get("http_headers") or []) if direct else None
+            with redirect_stdout(io.StringIO()), \
+                 patch.object(app_log.sys, "frozen", inp["frozen"], create=True), \
+                 patch.object(bcd.os.path, "isfile", side_effect=fake_isfile), \
+                 patch.object(bcd, "_cleanup_stale_cookie_files", return_value=None), \
+                 patch.object(bcd, "_quit_previous_mpv", return_value=True), \
+                 patch.object(bcd, "_pause_browser_media", return_value=None), \
+                 patch.object(bcd, "start_ipc_monitor", return_value=None), \
+                 patch.object(bcd, "_wait_pipe_ready", return_value=True), \
+                 patch.object(bcd.time, "sleep", return_value=None), \
+                 patch.object(bcd.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd, **kw)):
+                bcd.launch_player(
+                    inp["player_path"],
+                    inp["video_url"],
+                    inp["title"],
+                    audio_url=inp.get("audio_url"),
+                    sessdata=None,
+                    http_headers=hdrs,
+                    http_proxy=inp.get("http_proxy"),
+                    direct=direct,
+                    ytdl_format=inp.get("ytdl_format"),
+                    sub_urls=inp.get("sub_urls"),
+                    ytdlp_proxy=inp.get("ytdlp_proxy"),
+                    skip_throttle_probe=True,
+                    force_android=bool(inp.get("force_android", False)),
+                )
+        finally:
+            if orig_env_log is None:
+                os.environ.pop("BILIYTPLAYER_LOG", None)
+            else:
+                os.environ["BILIYTPLAYER_LOG"] = orig_env_log
+        return captured[0] if captured else []
+
+    for mode_key, is_direct in (("yt_direct_cases", True), ("yt_fallback_cases", False)):
+        for case in doc[mode_key]:
+            name = case["name"]
+            inp = case["input"]
+            exp = case["expected"]
+            cmd = _run_launch(inp, direct=is_direct)
+            r.check(cat, f"{name}/popen", len(cmd) > 0, "launch_player did not spawn mpv")
+            for exact in exp["must_contain_exact"]:
+                r.check(cat, f"{name}/exact:{exact[:40]}", exact in cmd, f"missing in cmd={cmd!r}")
+            for pref in exp["must_contain_prefixes"]:
+                r.check(cat, f"{name}/prefix:{pref}", any(a.startswith(pref) for a in cmd), f"missing prefix in cmd={cmd!r}")
+            for forbidden in exp["must_not_contain_substrings"]:
+                r.check(cat, f"{name}/forbid:{forbidden!r}", not any(forbidden in a for a in cmd), f"forbidden found in cmd={cmd!r}")
+            r.check_eq(cat, f"{name}/has_log_file", any(a.startswith("--log-file=") for a in cmd), exp["has_log_file"])
+            r.check_eq(cat, f"{name}/has_lua_script", any(a.startswith("--script=") for a in cmd), exp["has_lua_script"])
+
+    orig_proc = bcd._MPV_PROC
+    try:
+        for case in doc["early_exit_filter_cases"]:
+            name = case["name"]
+            inp = case["input"]
+            exp = case["expected"]
+            emitted: list[str] = []
+
+            class _FakeDrainProc:
+                def __init__(self, lines, rc):
+                    self.stdout = iter([ln + "\n" for ln in lines])
+                    self._rc = rc
+
+                def wait(self, timeout=None):
+                    return self._rc
+
+            proc = _FakeDrainProc(inp["lines"], inp["exit_code"])
+            bcd._MPV_PROC = proc
+            evt = threading.Event()
+            tail: deque = deque(maxlen=50)
+            with patch.object(bcd.time, "time", return_value=100.0 + inp["elapsed_secs"]):
+                bcd._drain_mpv_output(proc, tail, 100.0, emitted.append, evt)
+
+            r.check_eq(cat, f"early_exit/{name}/reported", len(emitted) > 0, exp["reported"])
+            if exp["reported"]:
+                r.check(
+                    cat,
+                    f"early_exit/{name}/code",
+                    f"(code={exp['code_str']})" in emitted[0],
+                    f"got {emitted!r}",
+                )
+                got_summary = emitted[1].strip() if len(emitted) > 1 else ""
+                r.check_eq(cat, f"early_exit/{name}/summary", got_summary, exp["summary"])
+    finally:
+        bcd._MPV_PROC = orig_proc
+
+
 def main() -> int:
     r = Runner()
     verify_bili_nav(r)
@@ -834,10 +1177,22 @@ def main() -> int:
     verify_common_qr(r)
     verify_common_episode(r)
     verify_common_launch_bili(r)
+    bili_common_pass = r.passed
+    bili_common_fail = r.failed
+
+    verify_yt_device_profile(r)
+    verify_yt_pick_real(r)
+    verify_yt_pick_synthetic(r)
+    verify_yt_throttle(r)
+    verify_yt_launch(r)
+    yt_pass = r.passed - bili_common_pass
+    yt_fail = r.failed - bili_common_fail
 
     print(f"=== BiliYTPlayer Python Baseline Parity (v{version.VERSION}) ===")
     for cat, (p, f) in r.cat_stats.items():
         print(f"  {cat:<20s} PASS={p:<4d} FAIL={f}")
+    print(f"SUBTOTAL (bili+common): PASS={bili_common_pass} FAIL={bili_common_fail}")
+    print(f"SUBTOTAL (yt):          PASS={yt_pass} FAIL={yt_fail}")
     print(f"TOTAL: PASS={r.passed} FAIL={r.failed}")
     return 0 if r.failed == 0 else 1
 

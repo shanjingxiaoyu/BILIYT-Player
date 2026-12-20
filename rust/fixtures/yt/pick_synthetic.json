@@ -1,0 +1,524 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic",
+  "source_file": "legacy/tests/test_yt_stream_selection.py + legacy/bili_clipboard_dolby.py",
+  "description": "Synthetic YouTube stream selection cases covering all legacy 37-test semantics plus BASELINE_DIFF synthetic boundaries (30Hz HFR suppression, 608x1080 odd rung, https-over-HLS, round_1dp precision, old GPU 360p lower-bound guard, DRC fallback, subtitle limits)",
+  "profiles": {
+    "4k_av1":      { "max_height": 2160, "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "4k_av1_30hz": { "max_height": 2160, "refresh_hz": 30, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "2k_vp9":      { "max_height": 1440, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": true,  "codec_weights": { "vp9": 3, "avc": 2, "av1": 0 } },
+    "1080p_av1":   { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } },
+    "1080p_vp9":   { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": true,  "codec_weights": { "vp9": 3, "avc": 2, "av1": 0 } },
+    "1080p_old":   { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": false, "codec_weights": { "avc": 3, "vp9": 1, "av1": 0 } },
+    "640p_av1":    { "max_height": 640,  "refresh_hz": 60, "av1_hwdec": true,  "vp9_hwdec": true,  "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 } }
+  },
+  "sample_4k60_info": {
+    "title": "Test 4K60 Video",
+    "language": "en",
+    "is_live": false,
+    "http_headers": { "User-Agent": "Mozilla/5.0 TestAgent" },
+    "subtitles": {
+      "zh-Hans": [{ "ext": "vtt", "url": "https://cdn.example/sub_zh.vtt" }]
+    },
+    "automatic_captions": {
+      "en": [{ "ext": "vtt", "url": "https://cdn.example/sub_en_auto.vtt" }]
+    },
+    "formats": [
+      { "format_id": "sb0", "ext": "mhtml", "protocol": "mhtml", "vcodec": "none", "acodec": "none", "url": "https://i.ytimg.com/sb0" },
+      { "format_id": "401", "width": 3840, "height": 2160, "fps": 60, "vbr": 16000, "vcodec": "av01.0.12M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/4k_av1" },
+      { "format_id": "315", "width": 3840, "height": 2160, "fps": 60, "vbr": 18000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/4k_vp9" },
+      { "format_id": "400", "width": 2560, "height": 1440, "fps": 60, "vbr": 7500, "vcodec": "av01.0.09M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/2k_av1" },
+      { "format_id": "308", "width": 2560, "height": 1440, "fps": 60, "vbr": 9000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/2k_vp9" },
+      { "format_id": "399", "width": 1920, "height": 1080, "fps": 60, "vbr": 2600, "vcodec": "av01.0.08M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/1080_av1" },
+      { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3200, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/1080_vp9_60" },
+      { "format_id": "248", "width": 1920, "height": 1080, "fps": 30, "vbr": 2200, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/1080_vp9_30" },
+      { "format_id": "299", "width": 1920, "height": 1080, "fps": 60, "vbr": 3400, "vcodec": "avc1.64002a", "acodec": "none", "protocol": "https", "url": "https://cdn.example/1080_avc_60" },
+      { "format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "protocol": "https", "url": "https://cdn.example/aac128" },
+      { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128.668, "protocol": "https", "url": "https://cdn.example/opus_raw" },
+      { "format_id": "251-drc", "format_note": "medium, DRC", "vcodec": "none", "acodec": "opus", "abr": 129.433, "protocol": "https", "url": "https://cdn.example/opus_drc" }
+    ]
+  },
+  "cases": [
+    {
+      "name": "legacy_4k_av1_drc_subs",
+      "use_sample_4k60": true,
+      "profile": "4k_av1",
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/4k_av1",
+        "audio_url": "https://cdn.example/opus_raw",
+        "vdesc": "AV1 2160p60fps 16000kbps (itag=401)",
+        "adesc": "Opus 129kbps",
+        "sub_urls": ["https://cdn.example/sub_zh.vtt", "https://cdn.example/sub_en_auto.vtt"]
+      }
+    },
+    {
+      "name": "legacy_2k_vp9_avoids_4k_and_av1",
+      "use_sample_4k60": true,
+      "profile": "2k_vp9",
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/2k_vp9",
+        "audio_url": "https://cdn.example/opus_raw",
+        "vdesc": "VP9 1440p60fps 9000kbps (itag=308)",
+        "adesc": "Opus 129kbps",
+        "sub_urls": ["https://cdn.example/sub_zh.vtt", "https://cdn.example/sub_en_auto.vtt"]
+      }
+    },
+    {
+      "name": "legacy_1080p_old_gpu_picks_h264",
+      "use_sample_4k60": true,
+      "profile": "1080p_old",
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/1080_avc_60",
+        "audio_url": "https://cdn.example/opus_raw",
+        "vdesc": "H.264 1080p60fps 3400kbps (itag=299)",
+        "adesc": "Opus 129kbps",
+        "sub_urls": ["https://cdn.example/sub_zh.vtt", "https://cdn.example/sub_en_auto.vtt"]
+      }
+    },
+    {
+      "name": "legacy_1080p_vp9_picks_vp9_60",
+      "use_sample_4k60": true,
+      "profile": "1080p_vp9",
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/1080_vp9_60",
+        "audio_url": "https://cdn.example/opus_raw",
+        "vdesc": "VP9 1080p60fps 3200kbps (itag=303)",
+        "adesc": "Opus 129kbps",
+        "sub_urls": ["https://cdn.example/sub_zh.vtt", "https://cdn.example/sub_en_auto.vtt"]
+      }
+    },
+    {
+      "name": "p0_multilang_drc_picks_en_original_non_drc",
+      "profile": "1080p_vp9",
+      "info": {
+        "title": "MrBeast Multi-Audio",
+        "language": "en",
+        "formats": [
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 30, "vbr": 2000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/v" },
+          { "format_id": "251-18", "language": "it", "format_note": "Italian", "vcodec": "none", "acodec": "opus", "abr": 132.416, "protocol": "https", "url": "https://cdn.example/it" },
+          { "format_id": "251-19", "language": "bn", "format_note": "Bangla", "vcodec": "none", "acodec": "opus", "abr": 132.496, "protocol": "https", "url": "https://cdn.example/bn" },
+          { "format_id": "251-20", "language": "en", "format_note": "English original (default)", "vcodec": "none", "acodec": "opus", "abr": 128.5, "protocol": "https", "url": "https://cdn.example/en_orig" },
+          { "format_id": "251-20-drc", "language": "en", "format_note": "English original (default), DRC", "vcodec": "none", "acodec": "opus", "abr": 130.1, "protocol": "https", "url": "https://cdn.example/en_orig_drc" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/v",
+        "audio_url": "https://cdn.example/en_orig",
+        "vdesc": "VP9 1080p 2000kbps (itag=303)",
+        "adesc": "Opus 128kbps [en]",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p0_portrait_1080x1920_short_side",
+      "profile": "1080p_vp9",
+      "info": {
+        "title": "Portrait Short",
+        "formats": [
+          { "format_id": "303", "width": 1080, "height": 1920, "fps": 60, "vbr": 3000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/p1080" },
+          { "format_id": "247", "width": 720, "height": 1280, "fps": 30, "vbr": 1500, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/p720" },
+          { "format_id": "244", "width": 540, "height": 960, "fps": 30, "vbr": 800, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/p540" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/p1080",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 1080x192060fps 3000kbps (itag=303)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p1_hls_4k_beats_360p_https",
+      "profile": "4k_av1",
+      "info": {
+        "title": "HLS 4K Replay",
+        "formats": [
+          { "format_id": "18", "width": 640, "height": 360, "fps": 30, "tbr": 500, "vcodec": "avc1", "acodec": "mp4a", "protocol": "https", "url": "https://cdn.example/360" },
+          { "format_id": "315", "width": 3840, "height": 2160, "fps": 60, "vbr": 18000, "vcodec": "vp09.00.51.08", "acodec": "none", "protocol": "m3u8_native", "url": "https://cdn.example/4k.m3u8" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/4k.m3u8",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 2160p60fps 18000kbps (itag=315)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "diff2_same_tier_https_beats_higher_bitrate_hls",
+      "baseline_diff_ref": "DIFF-2",
+      "note": "Explicitly freezes baseline behavior: direct https (468kbps) beats same-tier m3u8_native HLS (1470kbps).",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "HTTPS vs Higher Bitrate HLS Same Tier",
+        "formats": [
+          { "format_id": "137", "width": 1080, "height": 1920, "fps": 30, "vbr": 468, "vcodec": "avc1.640028", "acodec": "none", "protocol": "https", "url": "https://cdn.example/https_468" },
+          { "format_id": "270", "width": 1080, "height": 1920, "fps": 30, "vbr": 1470, "vcodec": "avc1.640028", "acodec": "none", "protocol": "m3u8_native", "url": "https://cdn.example/hls_1470.m3u8" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/https_468",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "H.264 1080x1920 468kbps (itag=137)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p1_hdr10_vp9_beats_sdr_av1",
+      "profile": "4k_av1",
+      "info": {
+        "title": "HDR vs SDR",
+        "formats": [
+          { "format_id": "399", "width": 1920, "height": 1080, "fps": 60, "vbr": 3000, "dynamic_range": "SDR", "vcodec": "av01.0.08M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/sdr_av1" },
+          { "format_id": "335", "width": 1920, "height": 1080, "fps": 60, "vbr": 6500, "dynamic_range": "HDR10", "vcodec": "vp9.2", "acodec": "none", "protocol": "https", "url": "https://cdn.example/hdr_vp9" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/hdr_vp9",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 1080p60fps HDR 6500kbps (itag=335)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p1_60fps_beats_30fps_on_60hz_display",
+      "profile": "4k_av1",
+      "info": {
+        "title": "60fps vs 30fps",
+        "formats": [
+          { "format_id": "399", "width": 1920, "height": 1080, "fps": 30, "vbr": 1500, "vcodec": "av01.0.08M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/30_av1" },
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 8000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/60_vp9" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/60_vp9",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 1080p60fps 8000kbps (itag=303)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "baseline_diff_30hz_display_disables_hfr_bit",
+      "note": "BASELINE_DIFF synthetic gap: on refresh_hz=30 (<=35), 60fps bit is 0 so higher effective-bitrate 30fps stream wins over lower-bitrate 60fps.",
+      "profile": "4k_av1_30hz",
+      "info": {
+        "title": "30Hz Display HFR Suppression",
+        "formats": [
+          { "format_id": "248", "width": 1920, "height": 1080, "fps": 30, "vbr": 5000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/30fps_high_br" },
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/60fps_low_br" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/30fps_high_br",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 1080p 5000kbps (itag=248)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "baseline_diff_nonstandard_608x1080_rung",
+      "baseline_diff_ref": "DIFF-3",
+      "note": "Synthetic non-standard 608x1080 (labeled 480p) rung under 640p ceiling beats 540x960 and excludes 720x1280.",
+      "profile": "640p_av1",
+      "info": {
+        "title": "Odd 608x1080 Rung",
+        "formats": [
+          { "format_id": "136", "width": 720, "height": 1280, "fps": 30, "vbr": 500, "vcodec": "avc1", "acodec": "none", "protocol": "https", "url": "https://cdn.example/720x1280" },
+          { "format_id": "788", "width": 608, "height": 1080, "fps": 30, "vbr": 118.021, "format_note": "480p", "vcodec": "av01.0.04M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/608x1080" },
+          { "format_id": "244", "width": 540, "height": 960, "fps": 30, "vbr": 800, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/540x960" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/608x1080",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "AV1 608x1080 118kbps (itag=788)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p1_no_separate_audio_prefers_muxed",
+      "profile": "4k_av1",
+      "info": {
+        "title": "No Separate Audio",
+        "formats": [
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/silent1080" },
+          { "format_id": "18", "width": 640, "height": 360, "fps": 30, "tbr": 500, "vcodec": "avc1", "acodec": "mp4a", "protocol": "https", "url": "https://cdn.example/muxed360" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/muxed360",
+        "audio_url": null,
+        "vdesc": "H.264 360p 500kbps (itag=18)",
+        "adesc": "内置音轨(mp4a)",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p1_aac_128_beats_low_opus_50",
+      "profile": "1080p_vp9",
+      "info": {
+        "title": "Opus 50 vs AAC 128",
+        "formats": [
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 30, "vbr": 2000, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/v" },
+          { "format_id": "249", "vcodec": "none", "acodec": "opus", "abr": 50.0, "protocol": "https", "url": "https://cdn.example/opus50" },
+          { "format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "protocol": "https", "url": "https://cdn.example/aac128" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/v",
+        "audio_url": "https://cdn.example/aac128",
+        "vdesc": "VP9 1080p 2000kbps (itag=303)",
+        "adesc": "AAC 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "p2_dirty_string_numbers_and_null_format",
+      "profile": "1080p_vp9",
+      "info": {
+        "title": "Dirty Fields",
+        "formats": [
+          null,
+          { "format_id": "303", "width": "1920.0", "height": "1080.0", "fps": "60", "vbr": "3500.5", "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/dirty_ok" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": "130.2", "protocol": "https", "url": "https://cdn.example/dirty_a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/dirty_ok",
+        "audio_url": "https://cdn.example/dirty_a",
+        "vdesc": "VP9 1080p60fps 3500kbps (itag=303)",
+        "adesc": "Opus 130kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "live_is_live_true_fallback",
+      "profile": "4k_av1",
+      "info": {
+        "title": "Live",
+        "is_live": true,
+        "formats": [
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3200, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/v" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": true,
+        "reason": "直播流走 ytdl_hook",
+        "title": "Live"
+      }
+    },
+    {
+      "name": "old_gpu_vp9_hdr_inversion_locks_h264",
+      "profile": "1080p_old",
+      "info": {
+        "title": "Old GPU VP9/HDR Inversion",
+        "formats": [
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3290, "dynamic_range": "SDR", "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/inv_vp9" },
+          { "format_id": "335", "width": 1920, "height": 1080, "fps": 60, "vbr": 6691, "dynamic_range": "HDR10", "vcodec": "vp9.2", "acodec": "none", "protocol": "https", "url": "https://cdn.example/inv_vp92_hdr" },
+          { "format_id": "299", "width": 1920, "height": 1080, "fps": 60, "vbr": 3558, "dynamic_range": "SDR", "vcodec": "avc1.64002a", "acodec": "none", "protocol": "https", "url": "https://cdn.example/inv_avc" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/inv_avc",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "H.264 1080p60fps 3558kbps (itag=299)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "old_gpu_360p_lower_bound_guard_unlocks_vp9_1080p",
+      "profile": "1080p_old",
+      "info": {
+        "title": "Old GPU AVC 360p Only Fallback",
+        "formats": [
+          { "format_id": "18", "width": 640, "height": 360, "fps": 30, "tbr": 500, "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "protocol": "https", "url": "https://cdn.example/avc_360" },
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3200, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/vp9_1080" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/vp9_1080",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "VP9 1080p60fps 3200kbps (itag=303)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "old_gpu_avc_720p_stays_locked_against_vp9_1080p",
+      "profile": "1080p_old",
+      "info": {
+        "title": "Old GPU AVC 720p Sufficient",
+        "formats": [
+          { "format_id": "136", "width": 1280, "height": 720, "fps": 30, "vbr": 1500, "vcodec": "avc1.4d401f", "acodec": "none", "protocol": "https", "url": "https://cdn.example/avc_720" },
+          { "format_id": "303", "width": 1920, "height": 1080, "fps": 60, "vbr": 3200, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/vp9_1080" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/avc_720",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "H.264 720p 1500kbps (itag=136)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "round_1dp_eff_br_tie_breaks_by_codec_weight",
+      "baseline_diff_ref": "DIFF-1",
+      "note": "VP9 1000.0*1.15=1150.0 vs AV1 851.85*1.35=1149.9975 -> both round_1dp to 1150.0; AV1 wins on codec_weight=3 > 2.",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "Float Rounding Tiebreaker",
+        "formats": [
+          { "format_id": "248", "width": 1920, "height": 1080, "fps": 30, "vbr": 1000.0, "vcodec": "vp9", "acodec": "none", "protocol": "https", "url": "https://cdn.example/vp9_tie" },
+          { "format_id": "399", "width": 1920, "height": 1080, "fps": 30, "vbr": 851.85, "vcodec": "av01.0.08M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/av1_tie" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/av1_tie",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "AV1 1080p 852kbps (itag=399)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "drc_only_audio_fallback_and_header_override",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "DRC Only + Header Merge",
+        "http_headers": { "User-Agent": "InfoUA", "X-Shared": "from-info" },
+        "formats": [
+          {
+            "format_id": "137",
+            "width": 1920,
+            "height": 1080,
+            "fps": 30,
+            "vbr": 2500,
+            "vcodec": "avc1.640028",
+            "acodec": "none",
+            "protocol": "https",
+            "url": "https://cdn.example/v",
+            "http_headers": { "X-Shared": "from-video", "X-Video": "1" }
+          },
+          { "format_id": "251-drc", "format_note": "medium, DRC", "vcodec": "none", "acodec": "opus", "abr": 128.0, "protocol": "https", "url": "https://cdn.example/drc_only" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/v",
+        "audio_url": "https://cdn.example/drc_only",
+        "vdesc": "H.264 1080p 2500kbps (itag=137)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": [],
+        "http_headers": { "User-Agent": "InfoUA", "X-Shared": "from-video", "X-Video": "1" }
+      }
+    },
+    {
+      "name": "all_formats_above_ceiling_falls_back_to_min_short_side",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "Only 1440p and 2160p",
+        "formats": [
+          { "format_id": "401", "width": 3840, "height": 2160, "fps": 60, "vbr": 16000, "vcodec": "av01.0.12M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/4k" },
+          { "format_id": "400", "width": 2560, "height": 1440, "fps": 60, "vbr": 8000, "vcodec": "av01.0.09M.08", "acodec": "none", "protocol": "https", "url": "https://cdn.example/2k" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/2k",
+        "audio_url": "https://cdn.example/a",
+        "vdesc": "AV1 1440p60fps 8000kbps (itag=400)",
+        "adesc": "Opus 128kbps",
+        "sub_urls": []
+      }
+    },
+    {
+      "name": "no_usable_video_falls_back_ytdl",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "Storyboard Only",
+        "formats": [
+          { "format_id": "sb0", "ext": "mhtml", "protocol": "mhtml", "vcodec": "none", "acodec": "none", "url": "https://cdn.example/sb0" },
+          { "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128, "protocol": "https", "url": "https://cdn.example/a" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": true,
+        "reason": "未解析到可用视频流",
+        "title": "Storyboard Only"
+      }
+    },
+    {
+      "name": "subtitle_vtt_over_srt_manual_over_auto_max_2",
+      "profile": "1080p_av1",
+      "info": {
+        "title": "Subtitle Priority",
+        "subtitles": {
+          "zh-TW": [{ "ext": "srt", "url": "https://cdn.example/zh_tw.srt" }],
+          "zh-CN": [
+            { "ext": "srt", "url": "https://cdn.example/zh_cn.srt" },
+            { "ext": "vtt", "url": "https://cdn.example/zh_cn.vtt" }
+          ],
+          "ja": [{ "ext": "vtt", "url": "https://cdn.example/ja.vtt" }]
+        },
+        "automatic_captions": {
+          "zh-Hans": [{ "ext": "vtt", "url": "https://cdn.example/zh_auto.vtt" }],
+          "en-US": [{ "ext": "srt", "url": "https://cdn.example/en_us_auto.srt" }]
+        },
+        "formats": [
+          { "format_id": "137", "width": 1920, "height": 1080, "fps": 30, "vbr": 2000, "vcodec": "avc1", "acodec": "none", "protocol": "https", "url": "https://cdn.example/v" }
+        ]
+      },
+      "expected": {
+        "fallback_ytdl": false,
+        "video_url": "https://cdn.example/v",
+        "audio_url": null,
+        "vdesc": "H.264 1080p 2000kbps (itag=137)",
+        "adesc": "无独立音轨",
+        "sub_urls": [
+          "https://cdn.example/zh_cn.vtt",
+          "https://cdn.example/en_us_auto.srt"
+        ]
+      }
+    }
+  ]
+}

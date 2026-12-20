@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic",
+  "source_file": "legacy/bili_clipboard_dolby.py",
+  "description": "YouTube GPU hardware-decode classification, virtual adapter filtering, display short-side tiering, and dynamic --ytdl-format generation",
+  "gpu_classify_cases": [
+    { "name": "empty_list_conservative_vp9", "gpus": [], "expected": [false, true] },
+    { "name": "nv_rtx_5060", "gpus": ["NVIDIA GeForce RTX 5060"], "expected": [true, true] },
+    { "name": "nv_rtx_3060_laptop", "gpus": ["NVIDIA GeForce RTX 3060 Laptop GPU"], "expected": [true, true] },
+    { "name": "nv_quadro_rtx_4000_turing_no_av1", "gpus": ["NVIDIA Quadro RTX 4000"], "expected": [false, true] },
+    { "name": "nv_rtx_pro_2000_blackwell", "gpus": ["NVIDIA RTX PRO 2000 Blackwell"], "expected": [true, true] },
+    { "name": "nv_rtx_a4000", "gpus": ["NVIDIA RTX A4000"], "expected": [true, true] },
+    { "name": "nv_rtx_4000_ada", "gpus": ["NVIDIA RTX 4000 Ada Generation"], "expected": [true, true] },
+    { "name": "nv_h100_pcie", "gpus": ["NVIDIA H100 PCIe"], "expected": [true, true] },
+    { "name": "nv_l4", "gpus": ["NVIDIA L4"], "expected": [true, true] },
+    { "name": "nv_t1000_vp9", "gpus": ["NVIDIA T1000"], "expected": [false, true] },
+    { "name": "nv_quadro_p2000_vp9", "gpus": ["NVIDIA Quadro P2000"], "expected": [false, true] },
+    { "name": "nv_rtx_2080_ti_vp9_only", "gpus": ["NVIDIA GeForce RTX 2080 Ti"], "expected": [false, true] },
+    { "name": "nv_gtx_1060_vp9_only", "gpus": ["NVIDIA GeForce GTX 1060 6GB"], "expected": [false, true] },
+    { "name": "nv_gtx_960_vp9_only", "gpus": ["NVIDIA GeForce GTX 960"], "expected": [false, true] },
+    { "name": "nv_mx450_vp9_only", "gpus": ["NVIDIA GeForce MX450"], "expected": [false, true] },
+    { "name": "nv_gt_710_old_avc_only", "gpus": ["NVIDIA GeForce GT 710"], "expected": [false, false] },
+    { "name": "amd_rx_6700_xt", "gpus": ["AMD Radeon RX 6700 XT"], "expected": [true, true] },
+    { "name": "amd_rx_6800m", "gpus": ["AMD Radeon RX 6800M"], "expected": [true, true] },
+    { "name": "amd_rx_7700s", "gpus": ["AMD Radeon RX 7700S"], "expected": [true, true] },
+    { "name": "amd_rx_6500_xt_navi24_no_av1", "gpus": ["AMD Radeon RX 6500 XT"], "expected": [false, true] },
+    { "name": "amd_rx_6500m_navi24_no_av1", "gpus": ["AMD Radeon RX 6500M"], "expected": [false, true] },
+    { "name": "amd_rx_6400_navi24_no_av1", "gpus": ["AMD Radeon RX 6400"], "expected": [false, true] },
+    { "name": "amd_rx_6300m_navi24_no_av1", "gpus": ["AMD Radeon RX 6300M"], "expected": [false, true] },
+    { "name": "amd_rx_5700_xt_vp9", "gpus": ["AMD Radeon RX 5700 XT"], "expected": [false, true] },
+    { "name": "amd_rx_580_vp9", "gpus": ["AMD Radeon RX 580"], "expected": [false, true] },
+    { "name": "amd_610m_igpu", "gpus": ["AMD Radeon 610M"], "expected": [true, true] },
+    { "name": "amd_860m_igpu", "gpus": ["AMD Radeon 860M"], "expected": [true, true] },
+    { "name": "amd_pro_w7900", "gpus": ["AMD Radeon PRO W7900"], "expected": [true, true] },
+    { "name": "amd_radeon_tm_graphics_vp9", "gpus": ["AMD Radeon(TM) Graphics"], "expected": [false, true] },
+    { "name": "intel_iris_xe", "gpus": ["Intel(R) Iris(R) Xe Graphics"], "expected": [true, true] },
+    { "name": "intel_uhd_710", "gpus": ["Intel(R) UHD Graphics 710"], "expected": [true, true] },
+    { "name": "intel_arc_a770", "gpus": ["Intel(R) Arc(TM) A770 Graphics"], "expected": [true, true] },
+    { "name": "intel_core_ultra_graphics", "gpus": ["Intel(R) Graphics"], "expected": [true, true] },
+    { "name": "intel_uhd_630_vp9", "gpus": ["Intel(R) UHD Graphics 630"], "expected": [false, true] },
+    { "name": "intel_hd_530_vp9", "gpus": ["Intel(R) HD Graphics 530"], "expected": [false, true] },
+    { "name": "intel_iris_plus_vp9", "gpus": ["Intel(R) Iris(R) Plus Graphics"], "expected": [false, true] },
+    { "name": "intel_hd_4000_old_avc_only", "gpus": ["Intel(R) HD Graphics 4000"], "expected": [false, false] },
+    { "name": "dual_gpu_union_amd_igpu_plus_rtx5060", "gpus": ["AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 5060"], "expected": [true, true] }
+  ],
+  "virtual_gpu_filter_cases": [
+    {
+      "name": "filters_virtual_and_preserves_physical",
+      "raw_gpus": ["Parsec Virtual Display Adapter", "Microsoft Basic Display Driver", "NVIDIA GeForce RTX 5060", "VMware SVGA 3D"],
+      "expected_physical": ["NVIDIA GeForce RTX 5060"],
+      "expected_hwdec": [true, true]
+    },
+    {
+      "name": "all_virtual_falls_back_to_conservative_vp9",
+      "raw_gpus": ["Citrix Indirect Display Adapter", "Spacedesk Graphics Adapter", "Remote Display Mirror"],
+      "expected_physical": [],
+      "expected_hwdec": [false, true]
+    }
+  ],
+  "profile_tier_cases": [
+    {
+      "name": "ssh_session_1024x768_fallback_1080p",
+      "note": "Matches T03 BASELINE_DIFF SSH session 0 display reading (1024x768@60Hz + RTX 5060)",
+      "width": 1024,
+      "height": 768,
+      "refresh_hz": 60,
+      "gpus": ["NVIDIA GeForce RTX 5060"],
+      "expected": {
+        "max_height": 1080,
+        "tier": "1080p",
+        "av1_hwdec": true,
+        "vp9_hwdec": true,
+        "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 },
+        "summary": "1024x768@60Hz(1080p) → 上限 1080p | 全编码硬解(AV1/VP9/H.264 画质优先)"
+      }
+    },
+    {
+      "name": "fhd_1920x1080_vp9_card",
+      "width": 1920,
+      "height": 1080,
+      "refresh_hz": 60,
+      "gpus": ["NVIDIA GeForce GTX 1060 6GB"],
+      "expected": {
+        "max_height": 1080,
+        "tier": "1080p",
+        "av1_hwdec": false,
+        "vp9_hwdec": true,
+        "codec_weights": { "vp9": 3, "avc": 2, "av1": 0 },
+        "summary": "1920x1080@60Hz(1080p) → 上限 1080p | VP9 硬解优先(避开高分AV1软解)"
+      }
+    },
+    {
+      "name": "qhd_2560x1440_144hz_old_card",
+      "width": 2560,
+      "height": 1440,
+      "refresh_hz": 144,
+      "gpus": ["NVIDIA GeForce GT 710"],
+      "expected": {
+        "max_height": 1440,
+        "tier": "2K",
+        "av1_hwdec": false,
+        "vp9_hwdec": false,
+        "codec_weights": { "avc": 3, "vp9": 1, "av1": 0 },
+        "summary": "2560x1440@144Hz(2K) → 上限 1440p | H.264 兼容优先"
+      }
+    },
+    {
+      "name": "laptop_2880x1800_2_8k_plus",
+      "width": 2880,
+      "height": 1800,
+      "refresh_hz": 120,
+      "gpus": ["Intel(R) Iris(R) Xe Graphics"],
+      "expected": {
+        "max_height": 2160,
+        "tier": "2.8K+",
+        "av1_hwdec": true,
+        "vp9_hwdec": true,
+        "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 },
+        "summary": "2880x1800@120Hz(2.8K+) → 上限 2160p | 全编码硬解(AV1/VP9/H.264 画质优先)"
+      }
+    },
+    {
+      "name": "uhd_3840x2160_4k",
+      "width": 3840,
+      "height": 2160,
+      "refresh_hz": 60,
+      "gpus": ["NVIDIA GeForce RTX 5060"],
+      "expected": {
+        "max_height": 2160,
+        "tier": "4K",
+        "av1_hwdec": true,
+        "vp9_hwdec": true,
+        "codec_weights": { "av1": 3, "vp9": 2, "avc": 1 },
+        "summary": "3840x2160@60Hz(4K) → 上限 2160p | 全编码硬解(AV1/VP9/H.264 画质优先)"
+      }
+    },
+    {
+      "name": "portrait_monitor_1440x2560_2k",
+      "width": 1440,
+      "height": 2560,
+      "refresh_hz": 60,
+      "gpus": [],
+      "expected": {
+        "max_height": 1440,
+        "tier": "2K",
+        "av1_hwdec": false,
+        "vp9_hwdec": true,
+        "codec_weights": { "vp9": 3, "avc": 2, "av1": 0 },
+        "summary": "1440x2560@60Hz(2K) → 上限 1440p | VP9 硬解优先(避开高分AV1软解)"
+      }
+    }
+  ],
+  "ytdl_format_cases": [
+    {
+      "name": "1080p_old_gpu",
+      "profile": { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": false },
+      "expected": "bestvideo[width<=1920][height<=1920][vcodec^=avc1]+bestaudio/bestvideo[width<=1920][height<=1920][vcodec!^=av01][vcodec!^=vp9][vcodec!^=vp09]+bestaudio/bestvideo[width<=1920][height<=1920][vcodec!^=av01]+bestaudio/best"
+    },
+    {
+      "name": "2k_vp9_gpu",
+      "profile": { "max_height": 1440, "refresh_hz": 60, "av1_hwdec": false, "vp9_hwdec": true },
+      "expected": "bestvideo[width<=2560][height<=2560][vcodec^=vp9]+bestaudio[acodec^=opus]/bestvideo[width<=2560][height<=2560][vcodec^=avc1]+bestaudio/bestvideo[width<=2560][height<=2560][vcodec!^=av01]+bestaudio/best"
+    },
+    {
+      "name": "4k_av1_gpu",
+      "profile": { "max_height": 2160, "refresh_hz": 60, "av1_hwdec": true, "vp9_hwdec": true },
+      "expected": "bestvideo[width<=3840][height<=3840][vcodec^=av01]+bestaudio[acodec^=opus]/bestvideo[width<=3840][height<=3840][vcodec^=vp9]+bestaudio[acodec^=opus]/bestvideo[width<=3840][height<=3840]+bestaudio/best"
+    },
+    {
+      "name": "1080p_av1_gpu",
+      "profile": { "max_height": 1080, "refresh_hz": 60, "av1_hwdec": true, "vp9_hwdec": true },
+      "expected": "bestvideo[width<=1920][height<=1920][vcodec^=av01]+bestaudio[acodec^=opus]/bestvideo[width<=1920][height<=1920][vcodec^=vp9]+bestaudio[acodec^=opus]/bestvideo[width<=1920][height<=1920]+bestaudio/best"
+    },
+    {
+      "name": "720p_custom_override",
+      "profile": { "max_height": 720, "refresh_hz": 60, "av1_hwdec": true, "vp9_hwdec": true },
+      "expected": "bestvideo[width<=1280][height<=1280][vcodec^=av01]+bestaudio[acodec^=opus]/bestvideo[width<=1280][height<=1280][vcodec^=vp9]+bestaudio[acodec^=opus]/bestvideo[width<=1280][height<=1280]+bestaudio/best"
+    }
+  ]
+}

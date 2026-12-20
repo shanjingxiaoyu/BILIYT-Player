@@ -1,9 +1,15 @@
-//! mpv 参数拼装（最小可编译形态）：对照 `launch_player` 的 B 站直链 cmd 列表与
-//! `_ipc_loadfile` 的命令序列。YouTube 自适应选流与 ytdl 参数拼装留待 T05 补齐。
+//! mpv 3 模式参数拼装、IPC 切流命令与早期异常退出报错行过滤。
 //!
-//! 硬约束（原项目 AGENTS.md）：凭证绝不落盘，SESSDATA 只走
-//! `--http-header-fields` 直传；发布版静默，`--log-file` 仅开发态
-//! （会把含 Cookie 的完整命令行写盘）。进程拉起/IPC 传输属平台层。
+//! 对照 `legacy/bili_clipboard_dolby.py` 的 `launch_player`、`_ipc_loadfile` 与 `_drain_mpv_output`：
+//! 1. **B 站直链**（`MpvMode::BiliDirect`）：CDN 直链 + `Referer`/`Cookie: SESSDATA=...` + DASH 音视频分离。
+//! 2. **YouTube 直链**（`MpvMode::YoutubeDirect`）：代理 + 头清洗（去 CRLF、去 hop-by-hop、
+//!    含逗号头丢弃、`User-Agent` 拆到 `--user-agent=`）+ 独立音轨 + 字幕直链。
+//! 3. **YouTube 回退**（`MpvMode::YoutubeYtdl`）：`ytdl_hook` + 动态 `--ytdl-format` +
+//!    `--ytdl-raw-options=socket-timeout=8[,proxy=...][,extractor-args=youtube:player_client=android]`。
+//!
+//! 安全红线（原项目 AGENTS.md）：
+//! - 凭证绝不落盘：SESSDATA 仅走 `--http-header-fields` 直传，绝不生成 `--cookies-file`。
+//! - 发布版静默：`log_file` 仅开发态或显式开启时填 `Some`，静默态绝不输出 `--log-file`。
 
 pub const REFERER: &str = "https://www.bilibili.com";
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -11,29 +17,90 @@ pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 /// Windows 命名管道 IPC 地址（mpv input-ipc-server 不支持 tcp:// 前缀）。
 pub const IPC_PIPE: &str = r"\\.\pipe\bili-mpv-ipc";
 
+const HOP_BY_HOP_DROP: [&str; 4] = ["host", "range", "content-length", "accept-encoding"];
+const EARLY_ERROR_KEYWORDS: [&str; 4] = ["ERROR", "Error", "Failed", "Cannot open"];
+pub const MPV_OUTPUT_TAIL_MAX: usize = 50;
+pub const MPV_EARLY_EXIT_WINDOW_SECS: f64 = 30.0;
+pub const MPV_SUMMARY_MAX_CHARS: usize = 400;
+
 /// 标题清洗：逗号换中文逗号（IPC set_property 显示安全）。
 pub fn sanitize_title(title: &str) -> String {
     title.replace(',', "，")
 }
 
-#[derive(Debug, Clone, Default)]
+/// 清洗 YouTube 直链 HTTP 请求头，对照 `launch_player` L2366-L2381：
+/// - 跳过空键；剥离值中的 `\r`、`\n`。
+/// - `User-Agent`（大小写不敏感）单独提取返回（空值视作 None；值含逗号照常保留）。
+/// - 丢弃 `host` / `range` / `content-length` / `accept-encoding`（大小写不敏感）。
+/// - 其余头若清洗后的值含逗号 `,` 则丢弃（防止破坏 mpv `--http-header-fields` 逗号分隔）。
+pub fn sanitize_yt_headers(headers: &[(String, String)]) -> (Option<String>, Vec<String>) {
+    let mut ua_val: Option<String> = None;
+    let mut extra_hdrs: Vec<String> = Vec::new();
+    for (k, v) in headers {
+        if k.is_empty() {
+            continue;
+        }
+        let kl = k.trim().to_lowercase();
+        let sv = v.replace(['\r', '\n'], "");
+        if kl == "user-agent" {
+            ua_val = Some(sv);
+        } else if !HOP_BY_HOP_DROP.contains(&kl.as_str()) && !sv.contains(',') {
+            extra_hdrs.push(format!("{k}: {sv}"));
+        }
+    }
+    let ua_val = ua_val.filter(|s| !s.is_empty());
+    (ua_val, extra_hdrs)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpvMode {
+    /// 模式 1：B 站 CDN 直链 + 鉴权头 + 可选独立音轨。
+    BiliDirect {
+        sessdata: String,
+        audio_url: Option<String>,
+    },
+    /// 模式 2：YouTube 直链（Python/Rust 侧主动选流配比后的 CDN 地址 + 头清洗 + 音轨 + 字幕）。
+    YoutubeDirect {
+        http_proxy: Option<String>,
+        http_headers: Vec<(String, String)>,
+        audio_url: Option<String>,
+        sub_urls: Vec<String>,
+    },
+    /// 模式 3：YouTube 回退（ytdl_hook + 动态 `--ytdl-format` + 代理 + 可选 android 限流兜底）。
+    YoutubeYtdl {
+        ytdlp_path: String,
+        ytdl_format: String,
+        http_proxy: Option<String>,
+        ytdlp_proxy: Option<String>,
+        force_android: bool,
+    },
+}
+
+impl Default for MpvMode {
+    fn default() -> Self {
+        Self::BiliDirect {
+            sessdata: String::new(),
+            audio_url: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MpvLaunch {
     pub player: String,
     pub url: String,
     pub title: String,
     pub config_dir: String,
     pub ipc: String,
-    /// 仅开发态 Some（发布版静默，防 Cookie 随命令行落盘）。
+    /// 仅开发态或显式覆盖时为 Some（发布版静默，防 Cookie 随命令行落盘）。
     pub log_file: Option<String>,
     /// bili-ipc.lua 路径；组装层确认文件存在才填，缺失则切集键静默失效。
     pub lua_script: Option<String>,
-    /// Some = B 站 CDN 直链模式；None = 非 B 站直链模式（YouTube 分支留待 T05）。
-    pub sessdata: Option<String>,
-    pub audio_url: Option<String>,
+    pub mode: MpvMode,
 }
 
 impl MpvLaunch {
-    /// 组装 mpv 启动命令行（阶段 1A 实装 B 站直链分支；YouTube 分支留待 T05 补齐）。
+    /// 按 3 种模式拼装 mpv 启动命令行参数列表。
     pub fn build_cmd(&self) -> Vec<String> {
         let mut cmd = vec![
             self.player.clone(),
@@ -49,15 +116,71 @@ impl MpvLaunch {
             cmd.push(format!("--script={lua}"));
         }
 
-        // 空串按原版 falsy 处理：仅非空 sessdata 走 B 站直链分支
-        if let Some(sessdata) = self.sessdata.as_deref().filter(|s| !s.is_empty()) {
-            // SESSDATA 是 URL 编码的（逗号为 %2C），不会破坏 mpv 按逗号切分头部
-            cmd.push(format!(
-                "--http-header-fields=Referer: {REFERER},Cookie: SESSDATA={sessdata}"
-            ));
-            cmd.push(format!("--user-agent={UA}"));
-            if let Some(audio) = self.audio_url.as_deref().filter(|s| !s.is_empty()) {
-                cmd.push(format!("--audio-file={audio}"));
+        match &self.mode {
+            MpvMode::BiliDirect {
+                sessdata,
+                audio_url,
+            } => {
+                // 空串按原版 falsy 处理：仅非空 sessdata 输出 B 站直链头
+                if !sessdata.is_empty() {
+                    // SESSDATA 是 URL 编码的（逗号为 %2C），不会破坏 mpv 按逗号切分头部
+                    cmd.push(format!(
+                        "--http-header-fields=Referer: {REFERER},Cookie: SESSDATA={sessdata}"
+                    ));
+                    cmd.push(format!("--user-agent={UA}"));
+                    if let Some(audio) = audio_url.as_deref().filter(|s| !s.is_empty()) {
+                        cmd.push(format!("--audio-file={audio}"));
+                    }
+                }
+            }
+            MpvMode::YoutubeDirect {
+                http_proxy,
+                http_headers,
+                audio_url,
+                sub_urls,
+            } => {
+                if let Some(proxy) = http_proxy.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.push(format!("--http-proxy={proxy}"));
+                }
+                if !http_headers.is_empty() {
+                    let (ua_val, extra_hdrs) = sanitize_yt_headers(http_headers);
+                    if let Some(ua) = ua_val {
+                        cmd.push(format!("--user-agent={ua}"));
+                    }
+                    if !extra_hdrs.is_empty() {
+                        cmd.push(format!("--http-header-fields={}", extra_hdrs.join(",")));
+                    }
+                }
+                if let Some(audio) = audio_url.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.push(format!("--audio-file={audio}"));
+                }
+                for su in sub_urls {
+                    if !su.is_empty() {
+                        cmd.push(format!("--sub-file={su}"));
+                    }
+                }
+            }
+            MpvMode::YoutubeYtdl {
+                ytdlp_path,
+                ytdl_format,
+                http_proxy,
+                ytdlp_proxy,
+                force_android,
+            } => {
+                let mut ytdl_opts = String::from("socket-timeout=8");
+                if let Some(p) = ytdlp_proxy.as_deref().filter(|s| !s.is_empty()) {
+                    ytdl_opts.push_str(",proxy=");
+                    ytdl_opts.push_str(p);
+                }
+                if let Some(p) = http_proxy.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.push(format!("--http-proxy={p}"));
+                }
+                if *force_android {
+                    ytdl_opts.push_str(",extractor-args=youtube:player_client=android");
+                }
+                cmd.push(format!("--script-opts=ytdl_hook-ytdl_path={ytdlp_path}"));
+                cmd.push(format!("--ytdl-format={ytdl_format}"));
+                cmd.push(format!("--ytdl-raw-options={ytdl_opts}"));
             }
         }
         cmd
@@ -65,9 +188,6 @@ impl MpvLaunch {
 }
 
 /// IPC 切流命令序列（不含传输与等待）：标题 → loadfile → audio-add。
-/// 实测：audio-file 非可写 property、loadfile options 不生效，
-/// `audio-add <url> select` 是唯一运行时挂音轨途径；组装层须在
-/// loadfile 后等约 1s 并核对 gen 再发 audio-add（防旧音轨挂新视频）。
 pub fn ipc_loadfile_cmds(
     video_url: &str,
     audio_url: Option<&str>,
@@ -87,26 +207,104 @@ pub fn ipc_loadfile_cmds(
     cmds
 }
 
+/// 判断是否为 mpv 实时播放进度行（`V:` / `AV:` / `A:`），对照 `_drain_mpv_output` L2278。
+pub fn is_mpv_progress_line(trimmed: &str) -> bool {
+    trimmed.starts_with("V:") || trimmed.starts_with("AV:") || trimmed.starts_with("A:")
+}
+
+/// 过滤空行与进度行，仅保留末尾最多 `max_len` 条有效输出（对照 `deque(maxlen=50)`）。
+pub fn collect_mpv_tail_lines<S: AsRef<str>>(lines: &[S], max_len: usize) -> Vec<String> {
+    let filtered: Vec<String> = lines
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty() && !is_mpv_progress_line(s))
+        .map(ToString::to_string)
+        .collect();
+    if filtered.len() > max_len {
+        filtered[filtered.len() - max_len..].to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// 从输出尾部提取包含早期错误关键字的行（对照 `_drain_mpv_output` L2288-L2291）。
+pub fn filter_mpv_error_lines<S: AsRef<str>>(tail: &[S]) -> Vec<String> {
+    tail.iter()
+        .map(|s| s.as_ref())
+        .filter(|x| EARLY_ERROR_KEYWORDS.iter().any(|k| x.contains(k)))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyExitReport {
+    pub code_str: String,
+    pub err_lines: Vec<String>,
+    pub summary: String,
+}
+
+/// 对照 `_drain_mpv_output` L2286-L2300：评估 mpv 退出是否属于起播早期加载失败并生成摘要。
+///
+/// 返回 `None` 的情况：
+/// - `exit_code == 0`（正常退出）
+/// - `elapsed_secs >= 30.0`（超出起播早期窗口）
+/// - 无错误行且已出现 `VO:`（已正常出画面，多为外部强关窗口）
+pub fn format_early_exit_report<S: AsRef<str>>(
+    raw_lines: &[S],
+    exit_code: i64,
+    elapsed_secs: f64,
+) -> Option<EarlyExitReport> {
+    if exit_code == 0 || elapsed_secs >= MPV_EARLY_EXIT_WINDOW_SECS {
+        return None;
+    }
+    let tail = collect_mpv_tail_lines(raw_lines, MPV_OUTPUT_TAIL_MAX);
+    let err_lines = filter_mpv_error_lines(&tail);
+    if err_lines.is_empty() && tail.iter().any(|x| x.starts_with("VO:")) {
+        return None;
+    }
+    let code_str = if exit_code > 255 {
+        format!("0x{:08X}", exit_code as u64)
+    } else {
+        exit_code.to_string()
+    };
+    let source = if !err_lines.is_empty() {
+        &err_lines
+    } else {
+        &tail
+    };
+    let start = source.len().saturating_sub(3);
+    let joined = source[start..].join("\n        ");
+    let summary: String = joined.chars().take(MPV_SUMMARY_MAX_CHARS).collect();
+    Some(EarlyExitReport {
+        code_str,
+        err_lines,
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn base() -> MpvLaunch {
+    fn base(mode: MpvMode) -> MpvLaunch {
         MpvLaunch {
             player: "mpv.exe".into(),
             url: "https://cdn/video.m4s".into(),
             title: "标题".into(),
             config_dir: "mpv-portable/portable_config".into(),
             ipc: IPC_PIPE.into(),
-            ..Default::default()
+            log_file: None,
+            lua_script: None,
+            mode,
         }
     }
 
     #[test]
     fn bili_cmd_headers_no_cookie_file() {
-        let mut l = base();
-        l.sessdata = Some("abc%2Cdef".into());
-        l.audio_url = Some("https://cdn/audio.m4s".into());
+        let mut l = base(MpvMode::BiliDirect {
+            sessdata: "abc%2Cdef".into(),
+            audio_url: Some("https://cdn/audio.m4s".into()),
+        });
         l.lua_script = Some("bili-ipc.lua".into());
         let cmd = l.build_cmd();
         assert_eq!(cmd[0], "mpv.exe");
@@ -123,6 +321,118 @@ mod tests {
     }
 
     #[test]
+    fn yt_direct_sanitizes_headers_and_redlines() {
+        let l = base(MpvMode::YoutubeDirect {
+            http_proxy: Some("http://127.0.0.1:7890".into()),
+            http_headers: vec![
+                (
+                    "User-Agent".into(),
+                    "Mozilla/5.0 (Win64; x64) Foo, Bar\r\nInjected".into(),
+                ),
+                ("Host".into(), "rr1.googlevideo.com".into()),
+                ("Range".into(), "bytes=0-100".into()),
+                ("Content-Length".into(), "123".into()),
+                ("Accept-Encoding".into(), "gzip, deflate".into()),
+                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+                ("Accept".into(), "*/*\r\n".into()),
+                ("X-Trace".into(), "ok\nval".into()),
+                ("".into(), "ignored".into()),
+            ],
+            audio_url: Some("https://cdn.example/opus".into()),
+            sub_urls: vec![
+                "https://cdn.example/zh.vtt".into(),
+                String::new(),
+                "https://cdn.example/en.vtt".into(),
+            ],
+        });
+        let cmd = l.build_cmd();
+        assert!(cmd.contains(&"--http-proxy=http://127.0.0.1:7890".to_string()));
+        assert!(cmd.contains(&"--user-agent=Mozilla/5.0 (Win64; x64) Foo, BarInjected".to_string()));
+        assert!(cmd.contains(&"--http-header-fields=Accept: */*,X-Trace: okval".to_string()));
+        assert!(cmd.contains(&"--audio-file=https://cdn.example/opus".to_string()));
+        assert!(cmd.contains(&"--sub-file=https://cdn.example/zh.vtt".to_string()));
+        assert!(cmd.contains(&"--sub-file=https://cdn.example/en.vtt".to_string()));
+        assert!(!cmd
+            .iter()
+            .any(|a| a.contains("cookies-file") || a.contains("log-file") || a.contains("Host:")));
+    }
+
+    #[test]
+    fn yt_fallback_mode_options_and_android_flag() {
+        let l = base(MpvMode::YoutubeYtdl {
+            ytdlp_path: "mpv-portable/yt-dlp.exe".into(),
+            ytdl_format: "bestvideo[width<=1920][height<=1920]+bestaudio/best".into(),
+            http_proxy: Some("http://127.0.0.1:7890".into()),
+            ytdlp_proxy: Some("socks5://127.0.0.1:1080".into()),
+            force_android: true,
+        });
+        let cmd = l.build_cmd();
+        assert!(cmd.contains(&"--http-proxy=http://127.0.0.1:7890".to_string()));
+        assert!(
+            cmd.contains(&"--script-opts=ytdl_hook-ytdl_path=mpv-portable/yt-dlp.exe".to_string())
+        );
+        assert!(cmd.contains(
+            &"--ytdl-format=bestvideo[width<=1920][height<=1920]+bestaudio/best".to_string()
+        ));
+        assert!(cmd.contains(
+            &"--ytdl-raw-options=socket-timeout=8,proxy=socks5://127.0.0.1:1080,extractor-args=youtube:player_client=android".to_string()
+        ));
+        assert!(!cmd
+            .iter()
+            .any(|a| a.contains("cookies-file") || a.contains("log-file")));
+    }
+
+    #[test]
+    fn early_exit_filter_behavior() {
+        let lines = [
+            "Playing: https://youtu.be/abc",
+            "V: 00:00:01 / 00:05:00",
+            "AV: 00:00:02 / 00:05:00",
+            "A: 00:00:02 / 00:05:00",
+            "[ytdl_hook] ERROR: Sign in to confirm you're not a bot",
+            "Failed to recognize file format.",
+        ];
+        let rep = format_early_exit_report(&lines, 2, 4.5).unwrap();
+        assert_eq!(rep.code_str, "2");
+        assert_eq!(rep.err_lines.len(), 2);
+        assert!(rep.summary.contains("ERROR: Sign in"));
+
+        // 正常退出或超过 30 秒不报
+        assert!(format_early_exit_report(&lines, 0, 4.5).is_none());
+        assert!(format_early_exit_report(&lines, 2, 30.0).is_none());
+
+        // 已出画面且无错误行不误报
+        let ok_vo = ["Playing: x", "VO: [gpu-next] 1920x1080 nv12"];
+        assert!(format_early_exit_report(&ok_vo, 1, 5.0).is_none());
+
+        // 退出码 > 255 按 0x%08X 格式化
+        let crash = format_early_exit_report(&["Cannot open file"], 0xC000_0005, 1.0).unwrap();
+        assert_eq!(crash.code_str, "0xC0000005");
+
+        // 多字节中文超 400 字符安全截断，且 tail 上限 50 条
+        let long_err = format!("ERROR: {}", "错".repeat(500));
+        let mut many: Vec<String> = (0..60).map(|i| format!("info {i}")).collect();
+        many.push(long_err);
+        let tail = collect_mpv_tail_lines(&many, MPV_OUTPUT_TAIL_MAX);
+        assert_eq!(tail.len(), 50);
+        let rep2 = format_early_exit_report(&many, 2, 1.0).unwrap();
+        assert_eq!(rep2.summary.chars().count(), 400);
+    }
+
+    #[test]
+    fn sanitize_yt_headers_empty_ua_and_mixed_case_hop_by_hop() {
+        let (ua, extra) = sanitize_yt_headers(&[
+            ("USER-AGENT".into(), "\r\n".into()),
+            ("hOsT".into(), "example.com".into()),
+            ("RaNgE".into(), "bytes=0-1".into()),
+            ("X-Empty".into(), String::new()),
+            ("X-Comma".into(), "a,b".into()),
+        ]);
+        assert_eq!(ua, None);
+        assert_eq!(extra, vec!["X-Empty: "]);
+    }
+
+    #[test]
     fn ipc_cmds_and_title_sanitize() {
         assert_eq!(sanitize_title("a,b"), "a，b");
         let cmds = ipc_loadfile_cmds("https://v", Some("https://a"), "t,1");
@@ -135,9 +445,10 @@ mod tests {
 
     #[test]
     fn empty_sessdata_does_not_emit_bili_headers() {
-        let mut l = base();
-        l.sessdata = Some(String::new());
-        l.audio_url = Some(String::new());
+        let l = base(MpvMode::BiliDirect {
+            sessdata: String::new(),
+            audio_url: Some(String::new()),
+        });
         let cmd = l.build_cmd();
         assert!(!cmd
             .iter()

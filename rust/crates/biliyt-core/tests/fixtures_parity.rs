@@ -8,11 +8,16 @@ use biliyt_core::{
     },
     episode::{mpv_event_action_json, Episode, EpisodeState},
     link::{dedup_key, match_link, parse_protocol_url, LinkDeduper},
-    mpv::{ipc_loadfile_cmds, MpvLaunch, IPC_PIPE},
+    mpv::{format_early_exit_report, ipc_loadfile_cmds, MpvLaunch, MpvMode, IPC_PIPE},
     pick::{pick_dolby_streams, PickedStreams},
     proxy::{normalize_system_proxy, pick_env_proxy, probe_ports_with, resolve},
     qr::{poll_path, QrLogin, QrState, QrTransport, STATUS_WAIT_SCAN},
+    throttle::{classify_probe_status, plan_probe_range, ProbeDecision, ProxyKey, ThrottleCache},
     wbi::{enc_wbi, encode_query, mixin_key},
+    yt::{
+        build_ytdl_format, classify_gpu_hwdec, filter_physical_gpus, pick_yt_streams, round_1dp,
+        CodecWeights, DeviceProfile, YtPickResult,
+    },
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -776,8 +781,10 @@ fn fixture_common_launch_bili() {
             ipc: IPC_PIPE.to_string(),
             log_file: enable_log.then(|| "logs/mpv.log".to_string()),
             lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
-            sessdata: as_str_opt(&inp["sessdata"]),
-            audio_url: as_str_opt(&inp["audio_url"]),
+            mode: MpvMode::BiliDirect {
+                sessdata: as_str_opt(&inp["sessdata"]).unwrap_or_default(),
+                audio_url: as_str_opt(&inp["audio_url"]),
+            },
         };
         let cmd = launch.build_cmd();
 
@@ -817,5 +824,549 @@ fn fixture_common_launch_bili() {
             exp["has_audio_file"].as_bool().unwrap(),
             "{name}/has_audio_file"
         );
+    }
+}
+
+fn hydrate_raw_yt_info(mut info: Value) -> Value {
+    let vid = info
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("vid")
+        .to_string();
+    if let Some(fmts) = info.get_mut("formats").and_then(Value::as_array_mut) {
+        for (idx, f) in fmts.iter_mut().enumerate() {
+            if let Some(obj) = f.as_object_mut() {
+                let has_url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_url {
+                    let fid = obj
+                        .get("format_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| idx.to_string());
+                    let proto = obj
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let suffix = if proto.contains("m3u8") { ".m3u8" } else { "" };
+                    obj.insert(
+                        "url".to_string(),
+                        Value::String(format!("https://cdn.example/{vid}/{fid}{suffix}")),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(subs) = info.get_mut("subtitles").and_then(Value::as_object_mut) {
+        for (lang, tracks) in subs.iter_mut() {
+            if let Some(arr) = tracks.as_array_mut() {
+                for (idx, t) in arr.iter_mut().enumerate() {
+                    if let Some(obj) = t.as_object_mut() {
+                        let has_url = obj
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_url {
+                            let ext = obj.get("ext").and_then(Value::as_str).unwrap_or("vtt");
+                            obj.insert(
+                                "url".to_string(),
+                                Value::String(format!(
+                                    "https://cdn.example/{vid}/sub/{lang}/{idx}.{ext}"
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    info
+}
+
+fn parse_yt_profile(v: &Value) -> DeviceProfile {
+    let max_height = v["max_height"].as_u64().unwrap() as u32;
+    let refresh_hz = v["refresh_hz"].as_u64().unwrap_or(60) as u32;
+    let av1_hwdec = v["av1_hwdec"].as_bool().unwrap();
+    let vp9_hwdec = v["vp9_hwdec"].as_bool().unwrap();
+    let mut prof = DeviceProfile::custom(max_height, refresh_hz, av1_hwdec, vp9_hwdec);
+    if let Some(cw) = v.get("codec_weights").and_then(Value::as_object) {
+        prof.codec_weights = CodecWeights {
+            av1: cw.get("av1").and_then(Value::as_i64).unwrap_or(0) as i32,
+            vp9: cw.get("vp9").and_then(Value::as_i64).unwrap_or(0) as i32,
+            avc: cw.get("avc").and_then(Value::as_i64).unwrap_or(0) as i32,
+            other: cw.get("other").and_then(Value::as_i64).unwrap_or(0) as i32,
+        };
+    }
+    prof
+}
+
+fn assert_yt_pick_case(name: &str, got: &YtPickResult, exp: &Value) {
+    let exp_fb = exp["fallback_ytdl"].as_bool().unwrap();
+    match (got, exp_fb) {
+        (YtPickResult::FallbackYtdl { reason, title }, true) => {
+            assert_eq!(reason, exp["reason"].as_str().unwrap(), "{name}/reason");
+            assert_eq!(title, exp["title"].as_str().unwrap(), "{name}/title");
+        }
+        (YtPickResult::Direct(d), false) => {
+            if let Some(t) = exp.get("title").and_then(Value::as_str) {
+                assert_eq!(d.title, t, "{name}/title");
+            }
+            if let Some(fid) = exp.get("video_format_id").and_then(Value::as_str) {
+                assert_eq!(
+                    d.video_fmt.get("format_id").and_then(Value::as_str),
+                    Some(fid),
+                    "{name}/video_format_id"
+                );
+            }
+            assert_eq!(
+                d.video_url,
+                exp["video_url"].as_str().unwrap(),
+                "{name}/video_url"
+            );
+            assert_eq!(
+                d.audio_url,
+                as_str_opt(&exp["audio_url"]),
+                "{name}/audio_url"
+            );
+            assert_eq!(d.vdesc, exp["vdesc"].as_str().unwrap(), "{name}/vdesc");
+            assert_eq!(d.adesc, exp["adesc"].as_str().unwrap(), "{name}/adesc");
+            let exp_subs: Vec<String> = exp["sub_urls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(d.sub_urls, exp_subs, "{name}/sub_urls");
+            if let Some(hdrs) = exp.get("http_headers").and_then(Value::as_object) {
+                let got_map: HashMap<String, String> = d.http_headers.iter().cloned().collect();
+                let exp_map: HashMap<String, String> = hdrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                    .collect();
+                assert_eq!(got_map, exp_map, "{name}/http_headers");
+            }
+        }
+        (other, _) => {
+            panic!("{name}: fallback mismatch, expected fallback={exp_fb}, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn fixture_yt_device_profile() {
+    let doc = load_fixture("yt/device_profile.json");
+    for case in doc["gpu_classify_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let gpus: Vec<&str> = case["gpus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let exp = case["expected"].as_array().unwrap();
+        let got = classify_gpu_hwdec(&gpus);
+        assert_eq!(
+            got,
+            (exp[0].as_bool().unwrap(), exp[1].as_bool().unwrap()),
+            "gpu/{name}"
+        );
+    }
+
+    for case in doc["virtual_gpu_filter_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let raw: Vec<&str> = case["raw_gpus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let filtered = filter_physical_gpus(&raw);
+        let exp_phys: Vec<String> = case["expected_physical"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(filtered, exp_phys, "vgpu/{name}/list");
+        let exp_hw = case["expected_hwdec"].as_array().unwrap();
+        assert_eq!(
+            classify_gpu_hwdec(&filtered),
+            (exp_hw[0].as_bool().unwrap(), exp_hw[1].as_bool().unwrap()),
+            "vgpu/{name}/hwdec"
+        );
+    }
+
+    for case in doc["profile_tier_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let gpus: Vec<String> = case["gpus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let prof = DeviceProfile::from_hardware(
+            case["width"].as_u64().unwrap() as u32,
+            case["height"].as_u64().unwrap() as u32,
+            case["refresh_hz"].as_u64().unwrap() as u32,
+            gpus,
+        );
+        let exp = &case["expected"];
+        assert_eq!(
+            prof.max_height,
+            exp["max_height"].as_u64().unwrap() as u32,
+            "tier/{name}"
+        );
+        assert_eq!(prof.tier, exp["tier"].as_str().unwrap(), "tier/{name}");
+        assert_eq!(
+            prof.av1_hwdec,
+            exp["av1_hwdec"].as_bool().unwrap(),
+            "tier/{name}"
+        );
+        assert_eq!(
+            prof.vp9_hwdec,
+            exp["vp9_hwdec"].as_bool().unwrap(),
+            "tier/{name}"
+        );
+        assert_eq!(
+            prof.summary,
+            exp["summary"].as_str().unwrap(),
+            "tier/{name}"
+        );
+        let cw = exp["codec_weights"].as_object().unwrap();
+        assert_eq!(
+            prof.codec_weights.av1,
+            cw["av1"].as_i64().unwrap() as i32,
+            "tier/{name}"
+        );
+        assert_eq!(
+            prof.codec_weights.vp9,
+            cw["vp9"].as_i64().unwrap() as i32,
+            "tier/{name}"
+        );
+        assert_eq!(
+            prof.codec_weights.avc,
+            cw["avc"].as_i64().unwrap() as i32,
+            "tier/{name}"
+        );
+    }
+
+    for case in doc["ytdl_format_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let prof = parse_yt_profile(&case["profile"]);
+        assert_eq!(
+            build_ytdl_format(&prof),
+            case["expected"].as_str().unwrap(),
+            "ytdl_fmt/{name}"
+        );
+    }
+}
+
+#[test]
+fn fixture_yt_pick_real_t03_samples() {
+    let doc = load_fixture("yt/pick_real.json");
+    let profiles = doc["profiles"].as_object().unwrap();
+    let mut raw_cache: HashMap<String, Value> = HashMap::new();
+
+    for case in doc["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let raw_rel = case["raw_file"].as_str().unwrap();
+        let info = raw_cache
+            .entry(raw_rel.to_string())
+            .or_insert_with(|| hydrate_raw_yt_info(load_fixture(&format!("yt/{raw_rel}"))));
+        let prof = parse_yt_profile(&profiles[case["profile"].as_str().unwrap()]);
+        let got = pick_yt_streams(info, &prof);
+        assert_yt_pick_case(name, &got, &case["expected"]);
+    }
+
+    // Explicit BASELINE_DIFF.md DIFF-1 margin assertion (701 vs 337 ~25kbps)
+    let lxb = &raw_cache["raw/LXb3EKWsInQ.json"];
+    let fmts = lxb["formats"].as_array().unwrap();
+    let v701 = fmts
+        .iter()
+        .find(|f| f.get("format_id").and_then(Value::as_str) == Some("701"))
+        .unwrap()["vbr"]
+        .as_f64()
+        .unwrap();
+    let v337 = fmts
+        .iter()
+        .find(|f| f.get("format_id").and_then(Value::as_str) == Some("337"))
+        .unwrap()["vbr"]
+        .as_f64()
+        .unwrap();
+    let eff701 = round_1dp(v701 * 1.35);
+    let eff337 = round_1dp(v337 * 1.15);
+    assert_eq!(eff701, 33253.3);
+    assert_eq!(eff337, 33228.4);
+    assert!(eff701 > eff337 && (eff701 - eff337) < 30.0);
+}
+
+#[test]
+fn fixture_yt_pick_synthetic() {
+    let doc = load_fixture("yt/pick_synthetic.json");
+    let profiles = doc["profiles"].as_object().unwrap();
+    let sample_4k60 = &doc["sample_4k60_info"];
+
+    for case in doc["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let info = if case
+            .get("use_sample_4k60")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            sample_4k60
+        } else {
+            &case["info"]
+        };
+        let prof = parse_yt_profile(&profiles[case["profile"].as_str().unwrap()]);
+        let got = pick_yt_streams(info, &prof);
+        assert_yt_pick_case(name, &got, &case["expected"]);
+    }
+}
+
+#[test]
+fn fixture_yt_throttle() {
+    let doc = load_fixture("yt/throttle.json");
+    assert_eq!(doc["origin"].as_str(), Some("synthetic"));
+
+    for case in doc["range_plan_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let inp = &case["input"];
+        let exp = &case["expected"];
+        let plan = plan_probe_range(
+            inp["url"].as_str(),
+            inp["filesize"].as_u64(),
+            inp["filesize_approx"].as_u64(),
+        );
+        if exp["should_probe"].as_bool().unwrap() {
+            let r = plan.unwrap_or_else(|| panic!("{name}: expected probe range"));
+            assert_eq!(r.start, exp["start"].as_u64().unwrap(), "{name}/start");
+            assert_eq!(r.end, exp["end"].as_u64().unwrap(), "{name}/end");
+        } else {
+            assert!(plan.is_none(), "{name}: expected None");
+        }
+    }
+
+    for case in doc["status_decision_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let status = case["status"].as_u64().unwrap() as u16;
+        let exp = &case["expected"];
+        let d = classify_probe_status(status);
+        assert_eq!(
+            d.is_throttled(),
+            exp["throttled"].as_bool().unwrap(),
+            "{name}/throttled"
+        );
+        assert_eq!(
+            d.should_cache(),
+            exp["cached"].as_bool().unwrap(),
+            "{name}/cached"
+        );
+    }
+
+    for seq in doc["cache_sequences"].as_array().unwrap() {
+        let sname = seq["name"].as_str().unwrap();
+        let mut cache = ThrottleCache::new();
+        for (idx, step) in seq["steps"].as_array().unwrap().iter().enumerate() {
+            let now = step["time"].as_f64().unwrap();
+            let key = ProxyKey::new(step["ytdlp_proxy"].as_str(), step["probe_proxy"].as_str());
+            let filesize = step["filesize"].as_u64();
+            let probe_status = step["probe_status"].as_u64().unwrap() as u16;
+
+            let (throttled, probed) = if let Some(cached) = cache.lookup(&key, now) {
+                (cached, false)
+            } else if plan_probe_range(Some("https://cdn.example/vseq"), filesize, None).is_none() {
+                (false, false)
+            } else {
+                let d = cache.record_status(key, probe_status, now);
+                (d == ProbeDecision::Throttled, true)
+            };
+
+            assert_eq!(
+                throttled,
+                step["expected_throttled"].as_bool().unwrap(),
+                "{sname}#{idx}/throttled"
+            );
+            assert_eq!(
+                probed,
+                step["expected_probe_called"].as_bool().unwrap(),
+                "{sname}#{idx}/probed"
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_yt_launch_and_early_exit() {
+    let doc = load_fixture("yt/launch_yt.json");
+
+    for case in doc["yt_direct_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let inp = &case["input"];
+        let exp = &case["expected"];
+        let frozen = inp["frozen"].as_bool().unwrap();
+        let env_log = inp["env_log"].as_str();
+        let enable_log = !frozen || env_log == Some("1");
+        let lua_exists = inp["lua_script_exists"].as_bool().unwrap();
+        let headers: Vec<(String, String)> = inp["http_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| {
+                (
+                    pair[0].as_str().unwrap().to_string(),
+                    pair[1].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let sub_urls: Vec<String> = inp["sub_urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+
+        let launch = MpvLaunch {
+            player: inp["player_path"].as_str().unwrap().to_string(),
+            url: inp["video_url"].as_str().unwrap().to_string(),
+            title: inp["title"].as_str().unwrap().to_string(),
+            config_dir: "mpv-portable/portable_config".to_string(),
+            ipc: IPC_PIPE.to_string(),
+            log_file: enable_log.then(|| "logs/mpv.log".to_string()),
+            lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
+            mode: MpvMode::YoutubeDirect {
+                http_proxy: as_str_opt(&inp["http_proxy"]),
+                http_headers: headers,
+                audio_url: as_str_opt(&inp["audio_url"]),
+                sub_urls,
+            },
+        };
+        let cmd = launch.build_cmd();
+        for exact in exp["must_contain_exact"].as_array().unwrap() {
+            let exact = exact.as_str().unwrap();
+            assert!(
+                cmd.iter().any(|a| a == exact),
+                "{name}: missing exact `{exact}` in {cmd:?}"
+            );
+        }
+        for pref in exp["must_contain_prefixes"].as_array().unwrap() {
+            let pref = pref.as_str().unwrap();
+            assert!(
+                cmd.iter().any(|a| a.starts_with(pref)),
+                "{name}: missing prefix `{pref}` in {cmd:?}"
+            );
+        }
+        for forbidden in exp["must_not_contain_substrings"].as_array().unwrap() {
+            let forbidden = forbidden.as_str().unwrap();
+            assert!(
+                !cmd.iter().any(|a| a.contains(forbidden)),
+                "{name}: forbidden `{forbidden}` found in {cmd:?}"
+            );
+        }
+        assert_eq!(
+            cmd.iter().any(|a| a.starts_with("--log-file=")),
+            exp["has_log_file"].as_bool().unwrap(),
+            "{name}/has_log_file"
+        );
+        assert_eq!(
+            cmd.iter().any(|a| a.starts_with("--script=")),
+            exp["has_lua_script"].as_bool().unwrap(),
+            "{name}/has_lua_script"
+        );
+    }
+
+    for case in doc["yt_fallback_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let inp = &case["input"];
+        let exp = &case["expected"];
+        let frozen = inp["frozen"].as_bool().unwrap();
+        let env_log = inp["env_log"].as_str();
+        let enable_log = !frozen || env_log == Some("1");
+        let lua_exists = inp["lua_script_exists"].as_bool().unwrap();
+
+        let launch = MpvLaunch {
+            player: inp["player_path"].as_str().unwrap().to_string(),
+            url: inp["video_url"].as_str().unwrap().to_string(),
+            title: inp["title"].as_str().unwrap().to_string(),
+            config_dir: "mpv-portable/portable_config".to_string(),
+            ipc: IPC_PIPE.to_string(),
+            log_file: enable_log.then(|| "logs/mpv.log".to_string()),
+            lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
+            mode: MpvMode::YoutubeYtdl {
+                ytdlp_path: "mpv-portable/yt-dlp.exe".to_string(),
+                ytdl_format: inp["ytdl_format"].as_str().unwrap().to_string(),
+                http_proxy: as_str_opt(&inp["http_proxy"]),
+                ytdlp_proxy: as_str_opt(&inp["ytdlp_proxy"]),
+                force_android: inp["force_android"].as_bool().unwrap(),
+            },
+        };
+        let cmd = launch.build_cmd();
+        for exact in exp["must_contain_exact"].as_array().unwrap() {
+            let exact = exact.as_str().unwrap();
+            assert!(
+                cmd.iter().any(|a| a == exact),
+                "{name}: missing exact `{exact}` in {cmd:?}"
+            );
+        }
+        for pref in exp["must_contain_prefixes"].as_array().unwrap() {
+            let pref = pref.as_str().unwrap();
+            assert!(
+                cmd.iter().any(|a| a.starts_with(pref)),
+                "{name}: missing prefix `{pref}` in {cmd:?}"
+            );
+        }
+        for forbidden in exp["must_not_contain_substrings"].as_array().unwrap() {
+            let forbidden = forbidden.as_str().unwrap();
+            assert!(
+                !cmd.iter().any(|a| a.contains(forbidden)),
+                "{name}: forbidden `{forbidden}` found in {cmd:?}"
+            );
+        }
+        assert_eq!(
+            cmd.iter().any(|a| a.starts_with("--log-file=")),
+            exp["has_log_file"].as_bool().unwrap(),
+            "{name}/has_log_file"
+        );
+        assert_eq!(
+            cmd.iter().any(|a| a.starts_with("--script=")),
+            exp["has_lua_script"].as_bool().unwrap(),
+            "{name}/has_lua_script"
+        );
+    }
+
+    for case in doc["early_exit_filter_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let inp = &case["input"];
+        let exp = &case["expected"];
+        let lines: Vec<&str> = inp["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        let rep = format_early_exit_report(
+            &lines,
+            inp["exit_code"].as_i64().unwrap(),
+            inp["elapsed_secs"].as_f64().unwrap(),
+        );
+        assert_eq!(
+            rep.is_some(),
+            exp["reported"].as_bool().unwrap(),
+            "early_exit/{name}"
+        );
+        if let Some(r) = rep {
+            assert_eq!(
+                r.code_str,
+                exp["code_str"].as_str().unwrap(),
+                "early_exit/{name}/code"
+            );
+            assert_eq!(
+                r.summary,
+                exp["summary"].as_str().unwrap(),
+                "early_exit/{name}/summary"
+            );
+        }
     }
 }
