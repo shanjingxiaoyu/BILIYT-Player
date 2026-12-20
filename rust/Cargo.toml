@@ -8,7 +8,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "clipboard"] }
 jiff = "0.2"
 md-5 = "0.10"
 qrcode = { version = "0.15.0", default-features = false }

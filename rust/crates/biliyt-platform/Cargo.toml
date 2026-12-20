@@ -7,3 +7,10 @@ license.workspace = true
 [dependencies]
 biliyt-core = { path = "../biliyt-core" }
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+wayland-client = { version = "0.31", default-features = false }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }

@@ -56,6 +56,16 @@ impl HistoryEntry {
     }
 }
 
+/// 后台或全局剪贴板读取不可用时，GUI 层统一给出的手动替代引导（单一来源）。
+pub const CLIPBOARD_UNSUPPORTED_GUIDANCE: &str =
+    "请在窗口内按 Ctrl+V 粘贴链接，或使用 biliyt:// 一键唤起。";
+
+/// 将原因说明与 [`CLIPBOARD_UNSUPPORTED_GUIDANCE`] 拼接为无重复引导、无双句号的完整提示。
+pub fn format_clipboard_unsupported(prefix: &str, reason: &str) -> String {
+    let reason = reason.trim_end_matches(['。', '.']);
+    format!("{prefix}{reason}。{CLIPBOARD_UNSUPPORTED_GUIDANCE}")
+}
+
 /// 剪贴板后台监听状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorStatus {
@@ -80,7 +90,7 @@ impl MonitorStatus {
                 "状态：正在监听剪贴板 — 复制 B 站 / YouTube 链接即可播放".to_string()
             }
             MonitorStatus::UnsupportedBackground { reason } => {
-                format!("不支持后台监听：{reason}。请用「从剪贴板播放」或 biliyt:// 唤起。")
+                format_clipboard_unsupported("不支持后台监听：", reason)
             }
             MonitorStatus::Failed { reason } => format!("监听不可用：{reason}"),
         }
@@ -288,13 +298,26 @@ mod tests {
         assert!(ls.status_bar_text().contains("正在监听剪贴板"));
 
         let wl = MonitorStatus::UnsupportedBackground {
-            reason: "Wayland 会话禁止全局读取剪贴板".to_string(),
+            reason: "当前 Wayland 桌面环境基于安全限制未开放后台剪贴板协议，无法后台监听或全局读取剪贴板".to_string(),
         };
         assert!(wl.is_refresh_enabled());
         let text = wl.status_bar_text();
         assert!(text.contains("Wayland"));
-        assert!(text.contains("从剪贴板播放"));
-        assert!(text.contains("biliyt://"));
+        assert!(text.contains("Ctrl+V"));
+        assert_eq!(text.matches("biliyt://").count(), 1);
+        assert!(!text.contains("。。"));
+        assert!(!text.contains("从剪贴板播放"));
+
+        let wl_dot = MonitorStatus::UnsupportedBackground {
+            reason: "Wayland 会话禁止全局读取剪贴板。".to_string(),
+        };
+        assert!(!wl_dot.status_bar_text().contains("。。"));
+
+        let manual_err = format_clipboard_unsupported("读取剪贴板失败：", "无 data-control");
+        assert_eq!(
+            manual_err,
+            "读取剪贴板失败：无 data-control。请在窗口内按 Ctrl+V 粘贴链接，或使用 biliyt:// 一键唤起。"
+        );
 
         let failed = MonitorStatus::Failed {
             reason: "后端未接入".to_string(),

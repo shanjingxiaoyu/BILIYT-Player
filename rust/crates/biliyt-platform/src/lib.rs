@@ -10,6 +10,8 @@
 pub mod controller;
 pub mod env_store;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod traits;
 
 pub use controller::{

@@ -11,9 +11,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use biliyt_core::link::MatchedLink;
 use biliyt_core::qr::QrTransport;
 use biliyt_platform::{
-    ActivationMessage, ClipboardWatch, ProtocolRegistrationStatus, Sessdata, SingleInstanceListener,
+    resolve_env_path_from_env, ActivationMessage, ClipboardWatch, DepCheckRequest, DepChecker,
+    DepsReport, PlatformError, PlatformResult, ProtocolRegistrationStatus, Sessdata,
+    SingleInstanceListener,
 };
 use eframe::egui::{
     self, Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, ViewportBuilder,
@@ -25,7 +28,7 @@ use crate::engine::{EngineEvent, PlaybackEngine, PlaybackWorker};
 use crate::fonts;
 use crate::platform_bundle::{ClipboardStartResult, PlatformBundle};
 use crate::qr_dialog::{show_qr_modal, QrAction, QrDialogState, QrLoginMode, QrTimings};
-use crate::state::{current_local_hms_hm, AppState, MonitorStatus};
+use crate::state::{current_local_hms_hm, format_clipboard_unsupported, AppState, MonitorStatus};
 use crate::tray_hook::{TrayCommand, TrayHook};
 use crate::version;
 
@@ -160,6 +163,109 @@ pub fn apply_verify_outcome(
     }
 }
 
+/// 后台依赖检查任务句柄（不阻塞首帧绘制，退出时丢弃 receiver 不 join）。
+pub struct DepCheckTask {
+    rx: Option<Receiver<PlatformResult<DepsReport>>>,
+}
+
+impl DepCheckTask {
+    /// 启动后台依赖检查线程并立即返回（绝不阻塞窗口首帧）。
+    pub fn spawn(
+        checker: Arc<dyn DepChecker>,
+        req: DepCheckRequest,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("biliyt-dep-check".to_string())
+            .spawn(move || {
+                let res = checker.check(&req);
+                let _ = tx.send(res);
+                wake();
+            })
+            .ok();
+        Self { rx: Some(rx) }
+    }
+
+    /// 非阻塞轮询依赖检查结果。
+    pub fn poll(&mut self) -> Option<PlatformResult<DepsReport>> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.rx = None;
+                Some(res)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                None
+            }
+        }
+    }
+
+    /// 退出时放弃等待检查结果（不 join，绝不卡死退出）。
+    pub fn cancel(&mut self) {
+        self.rx = None;
+    }
+}
+
+/// 将依赖检查报告格式化为 GUI 启动日志：
+/// - 必需项缺失或过旧：逐条记醒目告警日志并附带 `remediation` 安装/升级命令；
+/// - 必需项全部就绪：输出一条简短确认日志，不刷屏。
+pub fn format_dep_check_logs(report: &DepsReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in report.items.iter().filter(|i| i.required && !i.ok) {
+        match item
+            .remediation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rem) => lines.push(format!(
+                "[!] 必需依赖异常（{}）：{} | 安装/升级：{rem}",
+                item.label, item.detail
+            )),
+            None => lines.push(format!(
+                "[!] 必需依赖异常（{}）：{}",
+                item.label, item.detail
+            )),
+        }
+    }
+    if lines.is_empty() {
+        lines.push("[+] 运行环境依赖检查通过（mpv / yt-dlp 就绪）。".to_string());
+    }
+    lines
+}
+
+/// 处理窗口内粘贴事件（`egui::Event::Paste`，Ctrl+V）：
+/// - 扫码弹窗打开时不触发播放；
+/// - 走与「从剪贴板播放」按钮完全一致的手动语义（`enqueue_manual_clipboard`，绕过去重）；
+/// - 识别到链接返回入队列表并记日志，未识别到仅记一条日志不打扰。
+pub fn handle_window_paste_texts(
+    pasted_texts: &[String],
+    qr_dialog_open: bool,
+    state: &mut AppState,
+    mut log: impl FnMut(&str),
+) -> Vec<MatchedLink> {
+    if qr_dialog_open {
+        return Vec::new();
+    }
+    let mut links = Vec::new();
+    for text in pasted_texts {
+        if let Some(link) = state.enqueue_manual_clipboard(text) {
+            log(&format!(
+                "[*] 从窗口粘贴触发播放：{}:{}",
+                link.kind.as_str(),
+                link.id
+            ));
+            links.push(link);
+        } else {
+            log("[*] 粘贴内容中未识别到 B 站或 YouTube 链接。");
+        }
+    }
+    links
+}
+
 struct BoxedQrTransport(Box<dyn QrTransport + Send>);
 
 impl QrTransport for BoxedQrTransport {
@@ -199,6 +305,7 @@ pub struct BiliYtApp {
     qr_transport_factory: Option<QrTransportFactory>,
     sessdata_verifier: Option<SessdataVerifier>,
     pending_verify: Option<SessdataVerifyTask>,
+    pending_dep_check: Option<DepCheckTask>,
     logger: DevLogger,
     clock_origin: Instant,
     shutdown_done: bool,
@@ -244,6 +351,7 @@ impl BiliYtApp {
             qr_transport_factory: config.qr_transport_factory,
             sessdata_verifier: config.sessdata_verifier,
             pending_verify: None,
+            pending_dep_check: None,
             logger: config.logger,
             clock_origin: Instant::now(),
             shutdown_done: false,
@@ -330,6 +438,19 @@ impl BiliYtApp {
             }
         }
 
+        // 依赖检查：后台线程异步执行，绝不阻塞窗口首帧；.env 仅传路径查存在性
+        if let Some(checker) = self.bundle.dep_checker.clone() {
+            let env_path = resolve_env_path_from_env(None, self.bundle.config_dir.as_deref());
+            let req = DepCheckRequest {
+                env_path: Some(env_path),
+                ..Default::default()
+            };
+            let wake_ctx = self.egui_ctx.clone();
+            self.pending_dep_check = Some(DepCheckTask::spawn(checker, req, move || {
+                wake_ctx.request_repaint();
+            }));
+        }
+
         // 剪贴板后台监听
         match self.bundle.start_clipboard_watch(CLIPBOARD_POLL_INTERVAL) {
             ClipboardStartResult::Started(watch) => {
@@ -384,6 +505,12 @@ impl BiliYtApp {
                 } else {
                     self.log_msg("[*] 剪贴板中未识别到 B 站或 YouTube 链接。");
                 }
+            }
+            Err(PlatformError::Unsupported(reason)) => {
+                self.log_msg(&format!(
+                    "[!] {}",
+                    format_clipboard_unsupported("读取剪贴板失败：", &reason)
+                ));
             }
             Err(err) => {
                 self.log_msg(&format!("[!] 读取剪贴板失败：{err}"));
@@ -589,6 +716,22 @@ impl BiliYtApp {
                 self.log_msg(&msg);
             }
         }
+
+        // 7. 后台依赖检查结果
+        let dep_outcome = self.pending_dep_check.as_mut().and_then(DepCheckTask::poll);
+        if let Some(res) = dep_outcome {
+            self.pending_dep_check = None;
+            match res {
+                Ok(report) => {
+                    for line in format_dep_check_logs(&report) {
+                        self.log_msg(&line);
+                    }
+                }
+                Err(err) => {
+                    self.log_msg(&format!("[!] 运行环境依赖检查失败：{err}"));
+                }
+            }
+        }
     }
 
     fn request_quit(&mut self) {
@@ -607,6 +750,9 @@ impl BiliYtApp {
         if let Some(mut task) = self.pending_verify.take() {
             task.cancel();
         }
+        if let Some(mut task) = self.pending_dep_check.take() {
+            task.cancel();
+        }
         if let Some(watch) = self.clipboard_watch.take() {
             watch.stop();
         }
@@ -620,7 +766,37 @@ impl BiliYtApp {
 impl eframe::App for BiliYtApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_channels(ctx);
-        if self.qr_dialog.is_open() || self.pending_verify.is_some() {
+
+        // 窗口内粘贴（Ctrl+V -> egui::Event::Paste）：GNOME Wayland 无后台剪贴板时的主手动入口
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !pasted.is_empty() {
+            let mut logs = Vec::new();
+            let links = handle_window_paste_texts(
+                &pasted,
+                self.qr_dialog.is_open(),
+                &mut self.state,
+                |msg| logs.push(msg.to_string()),
+            );
+            for msg in logs {
+                self.log_msg(&msg);
+            }
+            for link in links {
+                self.worker.enqueue(link);
+            }
+        }
+
+        if self.qr_dialog.is_open()
+            || self.pending_verify.is_some()
+            || self.pending_dep_check.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.clipboard_watch.is_some()
             || self.activation_listener.is_some()
@@ -1021,5 +1197,132 @@ mod tests {
         assert_eq!(*updates2.lock().unwrap(), vec!["GOOD_TOKEN".to_string()]);
         assert!(state.is_logged_in());
         assert!(logs.iter().any(|l| l.contains("验证通过")));
+    }
+
+    #[test]
+    fn window_paste_enqueues_manual_bypasses_dedup_and_blocks_during_qr_modal() {
+        let mut state = AppState::default();
+        let mut logs = Vec::new();
+        let url = "https://www.bilibili.com/video/BV1xx411c7mD".to_string();
+
+        // 1) 正常粘贴识别到 B 站链接
+        let links1 =
+            handle_window_paste_texts(std::slice::from_ref(&url), false, &mut state, |m| {
+                logs.push(m.to_string())
+            });
+        assert_eq!(links1.len(), 1);
+        assert_eq!(links1[0].id, "BV1xx411c7mD");
+        assert!(logs.iter().any(|l| l.contains("从窗口粘贴触发播放")));
+
+        // 2) 手动语义绕过去重：连续粘贴同一链接仍触发播放
+        let links2 =
+            handle_window_paste_texts(std::slice::from_ref(&url), false, &mut state, |m| {
+                logs.push(m.to_string())
+            });
+        assert_eq!(links2.len(), 1);
+        assert_eq!(links2[0].id, "BV1xx411c7mD");
+
+        // 3) 粘贴普通非链接文本：不触发播放，只记一条提示日志
+        logs.clear();
+        let links3 = handle_window_paste_texts(
+            &["hello world no link here".to_string()],
+            false,
+            &mut state,
+            |m| logs.push(m.to_string()),
+        );
+        assert!(links3.is_empty());
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("未识别到"));
+
+        // 4) 扫码弹窗开着时粘贴不触发播放，也不记无关日志
+        logs.clear();
+        let links4 =
+            handle_window_paste_texts(&[url], true, &mut state, |m| logs.push(m.to_string()));
+        assert!(links4.is_empty());
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn dep_check_runs_async_in_background_and_formats_remediation() {
+        use biliyt_platform::{DepCheckItem, DepCheckRequest, DepChecker, DepsReport};
+
+        struct BlockingDepChecker {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            report: DepsReport,
+        }
+
+        impl DepChecker for BlockingDepChecker {
+            fn check(&self, _req: &DepCheckRequest) -> PlatformResult<DepsReport> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release.lock().unwrap().recv();
+                Ok(self.report.clone())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let checker = Arc::new(BlockingDepChecker {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            report: DepsReport {
+                items: vec![
+                    DepCheckItem {
+                        id: "mpv".to_string(),
+                        label: "mpv".to_string(),
+                        ok: false,
+                        detail: "未找到 mpv".to_string(),
+                        required: true,
+                        remediation: Some("sudo apt install mpv".to_string()),
+                    },
+                    DepCheckItem {
+                        id: "js-runtime".to_string(),
+                        label: "JS 运行时".to_string(),
+                        ok: false,
+                        detail: "未找到 node".to_string(),
+                        required: false,
+                        remediation: Some("sudo apt install nodejs".to_string()),
+                    },
+                ],
+            },
+        });
+
+        let t0 = Instant::now();
+        let mut task = DepCheckTask::spawn(checker, DepCheckRequest::default(), || {});
+        // 必须立即返回，绝不阻塞窗口首帧
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(task.poll().is_none());
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rep = loop {
+            if let Some(r) = task.poll() {
+                break r.unwrap();
+            }
+            assert!(Instant::now() < deadline, "dep check task timed out");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let warn_lines = format_dep_check_logs(&rep);
+        assert_eq!(warn_lines.len(), 1);
+        assert!(warn_lines[0].contains("mpv"));
+        assert!(warn_lines[0].contains("sudo apt install mpv"));
+
+        let ok_rep = DepsReport {
+            items: vec![DepCheckItem {
+                id: "mpv".to_string(),
+                label: "mpv".to_string(),
+                ok: true,
+                detail: "/usr/bin/mpv | mpv 0.38.0".to_string(),
+                required: true,
+                remediation: None,
+            }],
+        };
+        let ok_lines = format_dep_check_logs(&ok_rep);
+        assert_eq!(ok_lines.len(), 1);
+        assert!(ok_lines[0].contains("依赖检查通过"));
     }
 }

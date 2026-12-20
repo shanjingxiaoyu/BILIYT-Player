@@ -3,7 +3,9 @@
 //! BiliYTPlayer 主程序入口。
 //!
 //! 负责参数解析（`--register-protocol` / `--unregister-protocol` / `biliyt://`）、
-//! 单实例守卫抢占/热唤起转发，然后以降级平台集合启动 egui 主窗口。
+//! 单实例守卫抢占/热唤起转发，然后装配平台后端并启动 egui 主窗口：
+//! - Linux 下组装完整 [`biliyt_platform::linux::LinuxPlatform`] 后端集合（失败时记日志并降级）；
+//! - 其它平台暂保持 [`PlatformBundle::unavailable`]（Windows 后端在独立分支接入）。
 //!
 //! Windows Release 子系统取舍：
 //! - 启用 `windows_subsystem = "windows"` 避免双击弹出黑框（对齐 legacy PyInstaller `--windowed`）；
@@ -23,10 +25,51 @@ use biliyt_core::link::parse_protocol_url;
 use biliyt_net::BiliQrTransport;
 use biliyt_platform::StartupAction;
 
+fn build_platform_bundle() -> (PlatformBundle, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        use biliyt_platform::linux::{LinuxPaths, LinuxPlatform};
+
+        let paths = LinuxPaths::from_env();
+        if let Err(err) = paths.ensure_runtime_dir() {
+            let note = format!(
+                "初始化 Linux 运行时目录（{}）失败：{err}；已降级为无平台后端模式。",
+                paths.runtime_dir.display()
+            );
+            return (PlatformBundle::unavailable(), Some(note));
+        }
+
+        let linux = LinuxPlatform::with_paths(paths);
+        let bundle = PlatformBundle {
+            clipboard: Some(linux.clipboard),
+            single_instance: Some(linux.single_instance),
+            system_proxy: Some(linux.system_proxy),
+            hardware: Some(linux.hardware),
+            process_guard: Some(linux.process_guard),
+            mpv_ipc: Some(linux.mpv_ipc),
+            media_pause: Some(linux.media_pause),
+            protocol_registrar: Some(linux.protocol_registrar),
+            dep_checker: Some(linux.dep_checker),
+            credential_store: Some(linux.credential_store),
+            config_dir: Some(linux.paths.config_dir),
+        };
+        (bundle, None)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        (PlatformBundle::unavailable(), None)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let bundle = PlatformBundle::unavailable();
+    let (bundle, bundle_init_warn) = build_platform_bundle();
     let logger = DevLogger::from_env(bundle.config_dir.clone());
+    if let Some(warn) = bundle_init_warn {
+        eprintln!("{warn}");
+        logger.log("PLAT", &warn);
+    }
 
     if args.iter().skip(1).any(|a| a == "--unregister-protocol") {
         return match bundle.unregister_protocol() {

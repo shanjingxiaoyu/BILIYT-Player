@@ -53,7 +53,7 @@ use biliyt_net::{
 use biliyt_platform::{
     evict_previous_mpv, format_evict_warning, format_pipe_ready_warning, resolve_proxy_with,
     wait_pipe_ready, Clock, CoordinatorTimeouts, EpisodeController, EpisodeSnapshot,
-    ResolvedEpisodeStream, Sessdata, SwitchOutcome, SystemClock, WorkerHandle,
+    HardwareProbeReport, ResolvedEpisodeStream, Sessdata, SwitchOutcome, SystemClock, WorkerHandle,
 };
 
 use crate::app::SessdataVerifier;
@@ -95,7 +95,8 @@ pub struct PlaybackConfig {
     pub mpv_path: Option<PathBuf>,
     /// 显式 yt-dlp 可执行文件覆盖（生产为 `None` 走自动发现）。
     pub ytdlp_path: Option<PathBuf>,
-    /// 显式源配置目录覆盖（优先级高于 `bundle.config_dir` 与 CLI 兜底）。
+    /// 显式源配置目录覆盖（`None` 时走 CLI `resolve_config_dir(None)` 兜底；
+    /// `bundle.config_dir` 是用户数据目录如 `~/.config/BiliYTPlayer`，不放 `mpv-common.conf`）。
     pub source_config_dir: Option<PathBuf>,
     /// 显式运行时合并配置输出目录覆盖（测试隔离用）。
     pub runtime_config_dir_override: Option<PathBuf>,
@@ -323,17 +324,24 @@ impl RealPlaybackEngine {
         &mut self,
         events: &Sender<EngineEvent>,
     ) -> Option<PreparedRuntimeConfig> {
+        self.ensure_prepared_config_with_fallback(events, || resolve_config_dir(None))
+    }
+
+    fn ensure_prepared_config_with_fallback(
+        &mut self,
+        events: &Sender<EngineEvent>,
+        fallback_dir: impl FnOnce() -> PathBuf,
+    ) -> Option<PreparedRuntimeConfig> {
         if let Some(cached) = self.prepared_config.clone() {
             return Some(cached);
         }
 
-        // 优先级：显式覆盖 > bundle.config_dir > biliyt-cli env_store 路径解析兜底（迁移债）
-        let source_dir = self
-            .config
-            .source_config_dir
-            .clone()
-            .or_else(|| self.config.bundle.config_dir.clone())
-            .unwrap_or_else(|| resolve_config_dir(None));
+        // 仅认显式 source_config_dir 与 CLI resolve_config_dir(None) 兜底：
+        // bundle.config_dir 是用户数据目录（放 .env 与开发日志），不含 mpv-common.conf。
+        let source_dir = resolve_mpv_source_config_dir_with(
+            self.config.source_config_dir.as_deref(),
+            fallback_dir,
+        );
 
         let prepared = match prepare_runtime_config_dir(
             &source_dir,
@@ -825,6 +833,27 @@ impl RealPlaybackEngine {
         resolve_proxy_core(env_raw, |host| probe_ports_with(host, can_connect_tcp))
     }
 
+    fn resolve_device_probe(&self, events: &Sender<EngineEvent>) -> ProbeReport {
+        if let Some(override_rep) = self.config.probe_override.clone() {
+            return override_rep;
+        }
+        if let Some(hw) = self.config.bundle.hardware.as_ref() {
+            match hw.probe(self.config.force_probe_fallback) {
+                Ok(report) => return adapt_hardware_probe_report(report),
+                Err(err) => {
+                    self.emit_log(
+                        events,
+                        format!("  [!] 平台硬件探测失败 ({err})，回退默认画像。"),
+                    );
+                    return adapt_hardware_probe_report(HardwareProbeReport::fallback(
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        probe_device(self.config.force_probe_fallback)
+    }
+
     fn play_youtube(
         &mut self,
         mpv_exe: &Path,
@@ -845,13 +874,9 @@ impl RealPlaybackEngine {
         };
 
         let page_url = format!("https://www.youtube.com/watch?v={yt_id}");
-        let probe = self
-            .config
-            .probe_override
-            .clone()
-            .unwrap_or_else(|| probe_device(self.config.force_probe_fallback));
-        let mut profile = probe.profile;
-        if is_fallback_display_source(&probe.display_source) {
+        let probe = self.resolve_device_probe(events);
+        let mut profile = probe.profile.clone();
+        if probe.is_display_fallback() {
             self.emit_log(
                 events,
                 format!(
@@ -1179,6 +1204,55 @@ fn handle_switch_outcome(outcome: SwitchOutcome, tx: &Sender<EngineEvent>, logge
     }
 }
 
+/// 解析 mpv 配置源目录：仅认显式 `source_config_dir` 与 `resolve_config_dir(None)` 兜底，
+/// 绝不误用用户数据目录 `bundle.config_dir`（那里只放 `.env` 和开发日志，不含 `mpv-common.conf`）。
+pub fn resolve_mpv_source_config_dir(source_config_dir: Option<&Path>) -> PathBuf {
+    resolve_mpv_source_config_dir_with(source_config_dir, || resolve_config_dir(None))
+}
+
+fn resolve_mpv_source_config_dir_with(
+    source_config_dir: Option<&Path>,
+    fallback: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    source_config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(fallback)
+}
+
+/// 将平台层 [`HardwareProbeReport`] 适配为 CLI 过渡类型 [`ProbeReport`]。
+///
+/// 严格以 `report.display_is_fallback` 布尔契约为准，确保 `ProbeReport::is_display_fallback()`
+/// 在真探测与回退态两种情况下都判定准确，不靠后端文案碰运气：
+/// - `display_is_fallback == true` 时确保 `display_source` 命中回退判定；
+/// - `display_is_fallback == false` 时若文案偶然含触发词（如 DRM 的 `"刷新率默认 60Hz"`），
+///   规避触发词使 `is_display_fallback()` 严格为 `false`。
+pub fn adapt_hardware_probe_report(report: HardwareProbeReport) -> ProbeReport {
+    let display_source = if report.display_is_fallback {
+        if is_fallback_display_source(&report.display_source) {
+            report.display_source
+        } else if report.display_source.trim().is_empty() {
+            "默认回退".to_string()
+        } else {
+            format!("默认回退 ({})", report.display_source)
+        }
+    } else if is_fallback_display_source(&report.display_source) {
+        report
+            .display_source
+            .replace("默认", "按 60Hz 常规")
+            .replace("未实现", "未提供")
+            .replace("不支持", "未提供")
+    } else {
+        report.display_source
+    };
+
+    ProbeReport {
+        profile: report.profile,
+        display_source,
+        gpu_source: report.gpu_source,
+        notes: report.notes,
+    }
+}
+
 fn system_now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1194,4 +1268,159 @@ fn can_connect_tcp(host: &str, port: u16) -> bool {
         return false;
     };
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    use biliyt_core::yt::DeviceProfile;
+    use biliyt_platform::{HardwareProbe, PlatformError, PlatformResult};
+
+    struct FakeHardwareProbe {
+        result: Result<HardwareProbeReport, String>,
+    }
+
+    impl HardwareProbe for FakeHardwareProbe {
+        fn probe(&self, _force_fallback: bool) -> PlatformResult<HardwareProbeReport> {
+            self.result.clone().map_err(PlatformError::Other)
+        }
+    }
+
+    #[test]
+    fn config_dir_pointing_to_empty_user_dir_still_uses_fallback_mpv_source() {
+        let unique = format!(
+            "biliyt-empty-user-cfg-{}-{}",
+            std::process::id(),
+            system_now_secs() as u64
+        );
+        let empty_user_dir = std::env::temp_dir().join(&unique);
+        let runtime_out = std::env::temp_dir().join(format!("{unique}-runtime"));
+        fs::create_dir_all(&empty_user_dir).unwrap();
+
+        let bundle = PlatformBundle {
+            config_dir: Some(empty_user_dir.clone()),
+            ..PlatformBundle::unavailable()
+        };
+        let mut cfg = PlaybackConfig::production(bundle, DevLogger::disabled());
+        cfg.source_config_dir = None;
+        cfg.runtime_config_dir_override = Some(runtime_out.clone());
+
+        // 1) 确认 mpv 配置源只走 resolve_config_dir(None) 兜底，绝不取空的 bundle.config_dir
+        let resolved_source = resolve_mpv_source_config_dir(cfg.source_config_dir.as_deref());
+        assert_eq!(resolved_source, resolve_config_dir(None));
+        assert_ne!(resolved_source, empty_user_dir);
+
+        // 2) 用真实仓库 rust/config 作为兜底目录，验证 bundle.config_dir 指向空目录时合并仍成功
+        let repo_rust_config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        assert!(repo_rust_config.join("mpv-common.conf").is_file());
+        let mut engine = RealPlaybackEngine::new(cfg, || {});
+        let (tx, rx) = mpsc::channel();
+        let prepared =
+            engine.ensure_prepared_config_with_fallback(&tx, || repo_rust_config.clone());
+        assert!(
+            prepared.is_some(),
+            "ensure_prepared_config failed when bundle.config_dir was empty: {:?}",
+            rx.try_iter().collect::<Vec<_>>()
+        );
+        assert!(prepared.unwrap().dir.join("mpv.conf").is_file());
+
+        let _ = fs::remove_dir_all(&empty_user_dir);
+        let _ = fs::remove_dir_all(&runtime_out);
+    }
+
+    #[test]
+    fn hardware_probe_adaptation_respects_boolean_contract_and_priority() {
+        // 1) display_is_fallback=true 且文案不含关键词 -> 适配后 is_display_fallback() 必为 true
+        let fb_raw = HardwareProbeReport {
+            profile: DeviceProfile::from_hardware(1920, 1080, 60, Vec::new()),
+            display_source: "custom-no-display".to_string(),
+            gpu_source: "none".to_string(),
+            display_is_fallback: true,
+            notes: vec!["no display".to_string()],
+        };
+        let fb_adapted = adapt_hardware_probe_report(fb_raw);
+        assert!(fb_adapted.is_display_fallback());
+
+        // 2) display_is_fallback=false 但文案含「默认」（例如 Linux DRM 的「刷新率默认 60Hz」）
+        // -> 适配后 is_display_fallback() 必为 false，不靠文案碰运气误判回退
+        let drm_real = HardwareProbeReport {
+            profile: DeviceProfile::from_hardware(2560, 1440, 60, vec!["Intel".to_string()]),
+            display_source: "drm:card1-eDP-1/modes（刷新率默认 60Hz）".to_string(),
+            gpu_source: "lspci".to_string(),
+            display_is_fallback: false,
+            notes: Vec::new(),
+        };
+        let drm_adapted = adapt_hardware_probe_report(drm_real);
+        assert!(!drm_adapted.is_display_fallback());
+        assert_eq!(drm_adapted.profile.width, 2560);
+        assert_eq!(drm_adapted.profile.height, 1440);
+
+        // 3) 优先级：bundle.hardware 优先于 CLI probe_device
+        let hw_backend = Arc::new(FakeHardwareProbe {
+            result: Ok(HardwareProbeReport {
+                profile: DeviceProfile::from_hardware(
+                    3840,
+                    2160,
+                    120,
+                    vec!["NVIDIA RTX 4090".into()],
+                ),
+                display_source: "drm:card0-DP-1/modes（刷新率默认 60Hz）".to_string(),
+                gpu_source: "lspci".to_string(),
+                display_is_fallback: false,
+                notes: Vec::new(),
+            }),
+        });
+        let bundle_with_hw = PlatformBundle {
+            hardware: Some(hw_backend),
+            ..PlatformBundle::unavailable()
+        };
+        let cfg_hw = PlaybackConfig::production(bundle_with_hw.clone(), DevLogger::disabled());
+        let engine_hw = RealPlaybackEngine::new(cfg_hw, || {});
+        let (tx, _rx) = mpsc::channel();
+        let rep = engine_hw.resolve_device_probe(&tx);
+        assert!(!rep.is_display_fallback());
+        assert_eq!(
+            (
+                rep.profile.width,
+                rep.profile.height,
+                rep.profile.refresh_hz
+            ),
+            (3840, 2160, 120)
+        );
+
+        // 4) 优先级：probe_override 优先于 bundle.hardware
+        let mut cfg_override = PlaybackConfig::production(bundle_with_hw, DevLogger::disabled());
+        cfg_override.probe_override = Some(ProbeReport {
+            profile: DeviceProfile::from_hardware(1280, 720, 60, Vec::new()),
+            display_source: "test-override".to_string(),
+            gpu_source: "test-override".to_string(),
+            notes: Vec::new(),
+        });
+        let engine_override = RealPlaybackEngine::new(cfg_override, || {});
+        let rep_override = engine_override.resolve_device_probe(&tx);
+        assert_eq!(
+            (rep_override.profile.width, rep_override.profile.height),
+            (1280, 720)
+        );
+
+        // 5) bundle.hardware 报错时安全降级为回退态并记录日志
+        let bundle_err = PlatformBundle {
+            hardware: Some(Arc::new(FakeHardwareProbe {
+                result: Err("drm read failed".to_string()),
+            })),
+            ..PlatformBundle::unavailable()
+        };
+        let engine_err = RealPlaybackEngine::new(
+            PlaybackConfig::production(bundle_err, DevLogger::disabled()),
+            || {},
+        );
+        let (tx_err, rx_err) = mpsc::channel();
+        let rep_err = engine_err.resolve_device_probe(&tx_err);
+        assert!(rep_err.is_display_fallback());
+        assert!(rx_err
+            .try_iter()
+            .any(|ev| matches!(ev, EngineEvent::Log(s) if s.contains("drm read failed"))));
+    }
 }
