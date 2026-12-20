@@ -29,6 +29,9 @@ use crate::fonts;
 use crate::platform_bundle::{ClipboardStartResult, PlatformBundle};
 use crate::qr_dialog::{show_qr_modal, QrAction, QrDialogState, QrLoginMode, QrTimings};
 use crate::state::{current_local_hms_hm, format_clipboard_unsupported, AppState, MonitorStatus};
+use crate::tray::{
+    decide_close_action, should_restore_on_tray_lost, CloseDecision, MinimizeTracker, TrayHandle,
+};
 use crate::tray_hook::{TrayCommand, TrayHook};
 use crate::version;
 
@@ -285,6 +288,7 @@ pub struct AppConfig {
     pub initial_url: Option<String>,
     pub activation_listener: Option<SingleInstanceListener>,
     pub tray_hook: Option<TrayHook>,
+    pub tray_handle: Option<TrayHandle>,
     pub qr_transport_factory: Option<QrTransportFactory>,
     /// 扫码成功后在后台线程验证 `SESSDATA` 的验证器（`None` 时跳过远端验证并告警）。
     pub sessdata_verifier: Option<SessdataVerifier>,
@@ -302,6 +306,9 @@ pub struct BiliYtApp {
     clipboard_watch: Option<ClipboardWatch>,
     activation_listener: Option<SingleInstanceListener>,
     tray_hook: Option<TrayHook>,
+    tray_handle: Option<TrayHandle>,
+    prev_tray_active: bool,
+    minimize_tracker: MinimizeTracker,
     qr_transport_factory: Option<QrTransportFactory>,
     sessdata_verifier: Option<SessdataVerifier>,
     pending_verify: Option<SessdataVerifyTask>,
@@ -340,6 +347,10 @@ impl BiliYtApp {
             wake_ctx.request_repaint();
         });
 
+        let prev_tray_active = config
+            .tray_handle
+            .as_ref()
+            .is_some_and(TrayHandle::is_active);
         let mut app = Self {
             state: AppState::default(),
             qr_dialog: QrDialogState::closed(),
@@ -348,6 +359,9 @@ impl BiliYtApp {
             clipboard_watch: None,
             activation_listener: config.activation_listener,
             tray_hook: config.tray_hook,
+            tray_handle: config.tray_handle,
+            prev_tray_active,
+            minimize_tracker: MinimizeTracker::new(),
             qr_transport_factory: config.qr_transport_factory,
             sessdata_verifier: config.sessdata_verifier,
             pending_verify: None,
@@ -593,6 +607,24 @@ impl BiliYtApp {
         }
     }
 
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        self.minimize_tracker.mark_restoring();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if let Some(tray) = self.tray_hook.as_ref() {
+            tray.set_visible(true);
+        }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.minimize_tracker.mark_hidden();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if let Some(tray) = self.tray_hook.as_ref() {
+            tray.set_visible(false);
+        }
+    }
+
     fn drain_background_channels(&mut self, ctx: &egui::Context) {
         // 1. 剪贴板后台监听事件
         let mut cb_texts = Vec::new();
@@ -631,14 +663,7 @@ impl BiliYtApp {
         }
         for msg in activations {
             match msg {
-                ActivationMessage::ShowWindow => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    if let Some(tray) = self.tray_hook.as_ref() {
-                        tray.set_visible(true);
-                    }
-                }
+                ActivationMessage::ShowWindow => self.show_main_window(ctx),
                 ActivationMessage::OpenUrl { url } => {
                     if let Some(link) = self.state.enqueue_protocol_url(&url) {
                         self.log_msg(&format!(
@@ -648,8 +673,7 @@ impl BiliYtApp {
                         ));
                         self.worker.enqueue(link);
                     }
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.show_main_window(ctx);
                 }
             }
         }
@@ -662,7 +686,15 @@ impl BiliYtApp {
             }
         }
 
-        // 4. 托盘命令接缝
+        // 4. 托盘状态日志与命令接缝
+        let tray_logs = self
+            .tray_handle
+            .as_ref()
+            .map(TrayHandle::drain_status_logs)
+            .unwrap_or_default();
+        for msg in tray_logs {
+            self.log_msg(&msg);
+        }
         let tray_cmds = self
             .tray_hook
             .as_ref()
@@ -670,22 +702,13 @@ impl BiliYtApp {
             .unwrap_or_default();
         for cmd in tray_cmds {
             match cmd {
-                TrayCommand::ShowWindow => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    if let Some(tray) = self.tray_hook.as_ref() {
-                        tray.set_visible(true);
-                    }
-                }
-                TrayCommand::HideWindow => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                    if let Some(tray) = self.tray_hook.as_ref() {
-                        tray.set_visible(false);
-                    }
-                }
+                TrayCommand::ShowWindow => self.show_main_window(ctx),
+                TrayCommand::HideWindow => self.hide_to_tray(ctx),
                 TrayCommand::PlayFromClipboard => self.trigger_manual_clipboard_play(),
-                TrayCommand::Relogin => self.start_qr_login(QrLoginMode::Relogin),
+                TrayCommand::Relogin => {
+                    self.show_main_window(ctx);
+                    self.start_qr_login(QrLoginMode::Relogin);
+                }
                 TrayCommand::Quit => self.request_quit(),
             }
         }
@@ -759,6 +782,9 @@ impl BiliYtApp {
         if let Some(listener) = self.activation_listener.take() {
             listener.stop();
         }
+        if let Some(mut tray_handle) = self.tray_handle.take() {
+            tray_handle.shutdown();
+        }
         self.worker.stop();
     }
 }
@@ -766,6 +792,35 @@ impl BiliYtApp {
 impl eframe::App for BiliYtApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_channels(ctx);
+
+        let tray_active = self.tray_handle.as_ref().is_some_and(TrayHandle::is_active);
+        let exiting = self.state.is_exit_requested();
+        if should_restore_on_tray_lost(
+            self.prev_tray_active,
+            tray_active,
+            self.minimize_tracker.is_hidden(),
+            exiting,
+        ) {
+            self.show_main_window(ctx);
+            self.log_msg("[*] 托盘已断开，已自动恢复主窗口显示。");
+        }
+        self.prev_tray_active = tray_active;
+        if ctx.input(|i| i.viewport().close_requested())
+            && decide_close_action(tray_active, exiting) == CloseDecision::HideToTray
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            self.log_msg("[*] 已最小化到系统托盘，可从托盘图标恢复或右键退出。");
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        if self
+            .minimize_tracker
+            .observe(minimized, tray_active, exiting)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            self.hide_to_tray(ctx);
+            self.log_msg("[*] 窗口已最小化到系统托盘。");
+        }
 
         // 窗口内粘贴（Ctrl+V -> egui::Event::Paste）：GNOME Wayland 无后台剪贴板时的主手动入口
         let pasted: Vec<String> = ctx.input(|i| {

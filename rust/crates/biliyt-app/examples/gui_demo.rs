@@ -70,6 +70,7 @@ fn main() -> eframe::Result {
                 initial_url: None,
                 activation_listener: None,
                 tray_hook: None,
+                tray_handle: None,
                 qr_transport_factory: None,
                 sessdata_verifier: None,
                 logger: DevLogger::disabled(),

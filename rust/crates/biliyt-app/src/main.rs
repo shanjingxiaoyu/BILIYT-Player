@@ -20,6 +20,8 @@ use biliyt_app::app::{default_native_options, AppConfig, BiliYtApp, QrTransportF
 use biliyt_app::dev_log::DevLogger;
 use biliyt_app::platform_bundle::PlatformBundle;
 use biliyt_app::playback::{build_bili_sessdata_verifier, PlaybackConfig, RealPlaybackEngine};
+use biliyt_app::tray;
+use biliyt_app::tray_hook::TrayHook;
 use biliyt_app::version;
 use biliyt_core::link::parse_protocol_url;
 use biliyt_net::BiliQrTransport;
@@ -160,12 +162,18 @@ fn main() -> ExitCode {
             let engine = RealPlaybackEngine::new(engine_cfg, move || {
                 wake_ctx.request_repaint();
             });
+            let (tray_tx, tray_hook) = TrayHook::pair();
+            let tray_wake_ctx = cc.egui_ctx.clone();
+            let tray_handle = tray::start(tray_tx, move || {
+                tray_wake_ctx.request_repaint();
+            });
             let config = AppConfig {
                 bundle: app_bundle,
                 engine: Box::new(engine),
                 initial_url,
                 activation_listener,
-                tray_hook: None,
+                tray_hook: Some(tray_hook),
+                tray_handle: Some(tray_handle),
                 qr_transport_factory: Some(qr_factory),
                 sessdata_verifier: Some(sessdata_verifier),
                 logger,

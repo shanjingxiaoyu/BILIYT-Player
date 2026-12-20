@@ -16,5 +16,6 @@ pub mod platform_bundle;
 pub mod playback;
 pub mod qr_dialog;
 pub mod state;
+pub mod tray;
 pub mod tray_hook;
 pub mod version;
