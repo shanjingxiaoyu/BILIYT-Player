@@ -9,13 +9,14 @@ use crate::cli::PlayArgs;
 use crate::config_merge::prepare_runtime_config_dir;
 use crate::deps::platform_mpv_conf_name;
 use crate::env_store::{
-    discover_lua_script, discover_mpv_executable, load_sessdata, resolve_config_dir,
-    resolve_env_path, resolve_ipc_path, resolve_ytdlp_executable,
+    discover_mpv_executable, load_sessdata, resolve_config_dir, resolve_env_path,
+    resolve_ipc_path, resolve_lua_script_for_config, resolve_ytdlp_executable,
+    validate_loopback_base_url,
 };
-use crate::probe::probe_device;
+use crate::probe::{apply_max_height_override, probe_device};
 use biliyt_core::api::pick_streams_from_result;
 use biliyt_core::link::{match_link, LinkKind, MatchedLink};
-use biliyt_core::mpv::{MpvLaunch, MpvMode};
+use biliyt_core::mpv::{redact_proxy_url, MpvLaunch, MpvMode};
 use biliyt_core::proxy::{pick_env_proxy, probe_ports_with, resolve as resolve_proxy};
 use biliyt_core::throttle::{plan_probe_range_from_fmt, ProxyKey, ThrottleCache};
 use biliyt_core::yt::{build_ytdl_format, pick_yt_streams, YtPickResult};
@@ -128,7 +129,13 @@ fn play_bili(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        cfg.base_url = base;
+        match validate_loopback_base_url(&base, "BILIYT_API_BASE/--bili-api-base") {
+            Ok(valid) => cfg.base_url = valid,
+            Err(msg) => {
+                eprintln!("[!] {msg}");
+                return 1;
+            }
+        }
     }
 
     let client = match BiliClient::new(cfg) {
@@ -258,39 +265,54 @@ fn play_bili(
     spawn_and_wait_mpv(&launch)
 }
 
-fn play_youtube(
+pub fn play_youtube_with_cache(
     args: &PlayArgs,
     mpv_exe: &Path,
     config_dir: &Path,
     ipc: String,
     lua_script: Option<String>,
     yt_id: &str,
+    cache: &mut ThrottleCache,
 ) -> i32 {
     let Some(ytdlp_exe) = resolve_ytdlp_executable(args.ytdlp.as_deref()) else {
         eprintln!(
-            "[!] 未找到 yt-dlp 可执行文件（检查 --ytdlp、BILIYT_YTDLP_PATH、~/.local/bin/yt-dlp 或 PATH）"
+            "[!] 未找到 yt-dlp 可执行文件（检查 --ytdlp、BILIYT_YTDLP_PATH、exe 同级 mpv-portable/、~/.local/bin/yt-dlp 或 PATH）"
         );
         return 1;
     };
 
     let page_url = format!("https://www.youtube.com/watch?v={yt_id}");
     let probe = probe_device(false);
-    let profile = probe.profile;
+    let mut profile = probe.profile;
+    if is_display_fallback(&probe.display_source) {
+        println!(
+            "[*] 提示: 显示器探测回退 ({})，可通过 --max-height <n> 手动覆盖选流上限。",
+            probe.display_source
+        );
+    }
+    if let Some(max_h) = args.max_height {
+        apply_max_height_override(&mut profile, max_h);
+    }
     let ytdl_fmt = build_ytdl_format(&profile);
     println!("[*] 设备适配: {}", profile.summary);
 
     let (mpv_proxy, ytdlp_proxy) = resolve_cli_proxy(args);
     if let Some(p) = &mpv_proxy {
-        println!("[→] mpv 代理: {p}");
+        println!("[→] mpv 代理: {}", redact_proxy_url(p));
     }
     if let Some(p) = &ytdlp_proxy {
         if ytdlp_proxy != mpv_proxy {
-            println!("[→] yt-dlp 代理: {p}");
+            println!("[→] yt-dlp 代理: {}", redact_proxy_url(p));
         }
+    }
+    #[cfg(windows)]
+    if mpv_proxy.is_none() && ytdlp_proxy.is_none() {
+        println!(
+            "[*] 提示: 未探测到代理（Windows 注册表系统代理读取归 T10），当前直连，可用 --proxy 指定。"
+        );
     }
 
     let runner = YtdlpRunner::new(&ytdlp_exe);
-    let mut cache = ThrottleCache::new();
     let proxy_key = ProxyKey::new(ytdlp_proxy.as_deref(), mpv_proxy.as_deref());
 
     let fallback_launch = |title: String, force_android: bool| MpvLaunch {
@@ -310,17 +332,29 @@ fn play_youtube(
         },
     };
 
+    // 先查限流缓存：命中限流直接 android 首发 + 回退 force_android；命中不限流跳过探测；未命中走探测
+    let cached_throttled = cache.lookup(&proxy_key, now_unix_secs());
+    let force_android_init = cached_throttled == Some(true);
+    let first_extra: &[&str] = if force_android_init {
+        println!("[*] 当前代理处于限流缓存期，使用 android client 解析…");
+        &ANDROID_CLIENT_ARGS
+    } else {
+        println!("[*] 正在解析 YouTube 流信息并按设备配比…");
+        &[]
+    };
+
     // 单次调用 yt-dlp -J
-    println!("[*] 正在解析 YouTube 流信息并按设备配比…");
-    let info = match runner.fetch_json(&page_url, ytdlp_proxy.as_deref(), &[]) {
+    let info = match runner.fetch_json(&page_url, ytdlp_proxy.as_deref(), first_extra) {
         Ok(v) => v,
         Err(YtdlpError::BotCheck { message }) => {
-            eprintln!("[!] 当前节点触发 YouTube 人机验证 ({message})，回退 ytdl_hook。");
-            return spawn_and_wait_mpv(&fallback_launch(page_url.clone(), false));
+            eprintln!(
+                "[!] 建议更换干净代理节点：当前节点触发 YouTube 人机验证 ({message})，回退 ytdl_hook。"
+            );
+            return spawn_and_wait_mpv(&fallback_launch(page_url.clone(), force_android_init));
         }
         Err(e) => {
             eprintln!("[!] yt-dlp 预解析失败 ({e})，回退 ytdl_hook。");
-            return spawn_and_wait_mpv(&fallback_launch(page_url.clone(), false));
+            return spawn_and_wait_mpv(&fallback_launch(page_url.clone(), force_android_init));
         }
     };
 
@@ -332,13 +366,13 @@ fn play_youtube(
             } else {
                 title
             };
-            return spawn_and_wait_mpv(&fallback_launch(t, false));
+            return spawn_and_wait_mpv(&fallback_launch(t, force_android_init));
         }
         YtPickResult::Direct(p) => *p,
     };
 
-    // 中段 Range 限流探测（接 ThrottleCache）
-    if cache.lookup(&proxy_key, now_unix_secs()).is_none() {
+    // 仅缓存未命中时执行中段 Range 限流探测（接 ThrottleCache）
+    if cached_throttled.is_none() {
         if let Some(range) = plan_probe_range_from_fmt(&picked.video_fmt) {
             let probe_cfg = YtProbeConfig {
                 proxy: mpv_proxy.clone(),
@@ -346,7 +380,7 @@ fn play_youtube(
             };
             if let Ok(probe_client) = YtProbeClient::new(probe_cfg) {
                 let (status, decision) = probe_client.probe_and_record(
-                    &mut cache,
+                    cache,
                     proxy_key.clone(),
                     &range,
                     &picked.http_headers,
@@ -376,7 +410,9 @@ fn play_youtube(
                             }
                         },
                         Err(e) => {
-                            eprintln!("[!] android client 预解析失败 ({e})，回退 ytdl_hook(android)。");
+                            eprintln!(
+                                "[!] android client 预解析失败 ({e})，回退 ytdl_hook(android)。"
+                            );
                             return spawn_and_wait_mpv(&fallback_launch(
                                 picked.title.clone(),
                                 true,
@@ -423,6 +459,22 @@ fn play_youtube(
     spawn_and_wait_mpv(&launch)
 }
 
+fn is_display_fallback(source: &str) -> bool {
+    crate::probe::is_fallback_display_source(source)
+}
+
+fn play_youtube(
+    args: &PlayArgs,
+    mpv_exe: &Path,
+    config_dir: &Path,
+    ipc: String,
+    lua_script: Option<String>,
+    yt_id: &str,
+) -> i32 {
+    let mut cache = ThrottleCache::new();
+    play_youtube_with_cache(args, mpv_exe, config_dir, ipc, lua_script, yt_id, &mut cache)
+}
+
 pub fn run_play(args: &PlayArgs) -> i32 {
     let Some(matched) = match_link(&args.url) else {
         eprintln!("[!] 无法识别的链接: {}", args.url);
@@ -461,8 +513,13 @@ pub fn run_play(args: &PlayArgs) -> i32 {
     }
     let config_dir = prepared_cfg.dir;
     let ipc = resolve_ipc_path(args.ipc.as_deref());
-    let lua_script = discover_lua_script(args.lua_script.as_deref(), &config_dir)
-        .map(|p| p.to_string_lossy().into_owned());
+    let lua_script = resolve_lua_script_for_config(
+        args.lua_script.as_deref(),
+        &config_dir,
+        &source_config_dir,
+        prepared_cfg.used_existing_mpv_conf,
+    )
+    .map(|p| p.to_string_lossy().into_owned());
 
     match matched.kind {
         LinkKind::Youtube => play_youtube(args, &mpv_exe, &config_dir, ipc, lua_script, &matched.id),

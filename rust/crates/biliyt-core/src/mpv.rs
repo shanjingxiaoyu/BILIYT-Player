@@ -243,12 +243,123 @@ pub struct EarlyExitReport {
     pub summary: String,
 }
 
+/// 脱敏日志与报错文本中的敏感信息：
+/// - 任意 URL（含 `http://` / `https://` 等 `<scheme>://`）从 `?` 起整段替换至空白或引号为止
+///   （贪婪吞掉逗号、分号、`&` 等，防止 B 站/CDN 签名查询串泄漏）。
+/// - `SESSDATA=`（大小写不敏感）后的凭证值替换为 `<redacted>`（遇空白、`;`、`,`、`&`、引号停止）。
+pub fn redact_sensitive_text(input: &str) -> String {
+    let url_redacted = redact_url_queries(input);
+    redact_sessdata_values(&url_redacted)
+}
+
+fn is_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_url_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'')
+}
+
+fn redact_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"://") {
+            // 确认前面存在合法 URL scheme
+            let mut s = out.len();
+            while s > 0 && is_scheme_char(out.as_bytes()[s - 1]) {
+                s -= 1;
+            }
+            let has_scheme = s < out.len() && out.as_bytes()[s].is_ascii_alphabetic();
+            out.push_str("://");
+            i += 3;
+            if has_scheme {
+                while i < bytes.len() {
+                    let ch = input[i..].chars().next().unwrap();
+                    if is_url_terminator(ch) {
+                        break;
+                    }
+                    if ch == '?' {
+                        out.push_str("?<redacted>");
+                        i += 1;
+                        while i < bytes.len() {
+                            let qc = input[i..].chars().next().unwrap();
+                            if is_url_terminator(qc) {
+                                break;
+                            }
+                            i += qc.len_utf8();
+                        }
+                        break;
+                    }
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_sessdata_values(input: &str) -> String {
+    const NEEDLE: &[u8] = b"sessdata=";
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if i + NEEDLE.len() <= bytes.len()
+            && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
+            out.push_str(&input[i..i + NEEDLE.len()]);
+            out.push_str("<redacted>");
+            i += NEEDLE.len();
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, ';' | ',' | '&' | '"' | '\'') {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 脱敏代理 URL 中的 `user:pass@` 凭据与查询串（无凭据时原样保留）。
+pub fn redact_proxy_url(url: &str) -> String {
+    let redacted = if let Some(scheme_pos) = url.find("://") {
+        let rest_start = scheme_pos + 3;
+        let rest = &url[rest_start..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!("{}***{}", &url[..rest_start], &rest[at_pos..])
+        } else {
+            url.to_string()
+        }
+    } else {
+        url.to_string()
+    };
+    redact_sensitive_text(&redacted)
+}
+
 /// 对照 `_drain_mpv_output` L2286-L2300：评估 mpv 退出是否属于起播早期加载失败并生成摘要。
 ///
 /// 返回 `None` 的情况：
 /// - `exit_code == 0`（正常退出）
 /// - `elapsed_secs >= 30.0`（超出起播早期窗口）
 /// - 无错误行且已出现 `VO:`（已正常出画面，多为外部强关窗口）
+///
+/// 输出行在写入报告前统一脱敏，避免签名直链查询串与 `SESSDATA` 外泄。
 pub fn format_early_exit_report<S: AsRef<str>>(
     raw_lines: &[S],
     exit_code: i64,
@@ -258,7 +369,10 @@ pub fn format_early_exit_report<S: AsRef<str>>(
         return None;
     }
     let tail = collect_mpv_tail_lines(raw_lines, MPV_OUTPUT_TAIL_MAX);
-    let err_lines = filter_mpv_error_lines(&tail);
+    let err_lines: Vec<String> = filter_mpv_error_lines(&tail)
+        .into_iter()
+        .map(|s| redact_sensitive_text(&s))
+        .collect();
     if err_lines.is_empty() && tail.iter().any(|x| x.starts_with("VO:")) {
         return None;
     }
@@ -267,10 +381,12 @@ pub fn format_early_exit_report<S: AsRef<str>>(
     } else {
         exit_code.to_string()
     };
-    let source = if !err_lines.is_empty() {
+    let tail_redacted: Vec<String>;
+    let source: &[String] = if !err_lines.is_empty() {
         &err_lines
     } else {
-        &tail
+        tail_redacted = tail.iter().map(|s| redact_sensitive_text(s)).collect();
+        &tail_redacted
     };
     let start = source.len().saturating_sub(3);
     let joined = source[start..].join("\n        ");
@@ -453,5 +569,52 @@ mod tests {
         assert!(!cmd
             .iter()
             .any(|a| a.contains("SESSDATA=") || a.contains("--audio-file=")));
+    }
+
+    #[test]
+    fn redact_sensitive_text_and_early_exit_report() {
+        let lines = [
+            "Failed to open https://xy123.bilivideo.com/upgcxcode/video.m4s?e=123,456&upsig=TOP_SECRET&trid=999",
+            "ERROR: bad header \"https://cdn.example/a?sig=XYZ,ABC&foo=1\" Cookie: SESSDATA=FAKE%2CSECRET%2C1; buvid3=OK",
+            "Failed sessdata=lower_secret,other=1",
+        ];
+        let rep = format_early_exit_report(&lines, 2, 3.0).unwrap();
+        for forbidden in ["TOP_SECRET", "XYZ", "ABC", "FAKE%2CSECRET%2C1", "lower_secret", "123,456"] {
+            assert!(
+                !rep.summary.contains(forbidden),
+                "summary leaked {forbidden}: {}",
+                rep.summary
+            );
+            assert!(
+                !rep.err_lines.iter().any(|l| l.contains(forbidden)),
+                "err_lines leaked {forbidden}: {:?}",
+                rep.err_lines
+            );
+        }
+        assert!(rep.summary.contains("https://xy123.bilivideo.com/upgcxcode/video.m4s?<redacted>"));
+        assert!(rep.summary.contains("SESSDATA=<redacted>; buvid3=OK"));
+        assert!(rep.summary.contains("sessdata=<redacted>,other=1"));
+
+        // 无错误关键字的 fallback tail 也必须脱敏
+        let tail_only = ["opening https://cdn.example/v?upsig=TAIL_SECRET,1&e=2"];
+        let rep_tail = format_early_exit_report(&tail_only, 1, 2.0).unwrap();
+        assert!(!rep_tail.summary.contains("TAIL_SECRET"));
+        assert!(rep_tail.summary.contains("https://cdn.example/v?<redacted>"));
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_userinfo_and_query() {
+        assert_eq!(
+            redact_proxy_url("http://user:pass@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://admin:p@ssword@proxy.local:1080/path?tok=secret"),
+            "socks5://***@proxy.local:1080/path?<redacted>"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 }

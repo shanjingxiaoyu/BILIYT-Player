@@ -157,6 +157,11 @@ impl BiliClient {
                             return Err(BiliNetError::Transport(e.to_string()));
                         }
                     };
+                    if !body.is_empty() {
+                        if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                            return Ok(json);
+                        }
+                    }
                     if !(200..300).contains(&status) {
                         return Err(BiliNetError::HttpStatus(status));
                     }

@@ -239,6 +239,30 @@ fn bili_client_http_500_nav_invalid_and_timeout_retry() {
     h500.join().unwrap();
     assert!(matches!(err, BiliNetError::HttpStatus(500)));
 
+    // 1b) HTTP 412 with JSON error body -> preserve Bilibili code/message as BiliNetError::Api
+    let (base_412, h412) = spawn_one_shot_server(|_, mut s| {
+        let body = r#"{"code":-352,"message":"风控校验失败"}"#;
+        let resp = format!(
+            "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let client_412 = BiliClient::new(BiliClientConfig {
+        base_url: base_412,
+        timeout: Duration::from_secs(2),
+        playurl_timeout: Duration::from_secs(2),
+        timeout_retries: 0,
+    })
+    .unwrap();
+    let err_412 = client_412.init_session("FAKE_SESS").unwrap_err();
+    h412.join().unwrap();
+    assert!(
+        matches!(err_412, BiliNetError::Api(ref e) if e.code == -352 && e.message.contains("风控校验失败")),
+        "unexpected error for HTTP 412 JSON: {err_412:?}"
+    );
+
     // 2) nav code=-101 -> BiliNetError::Api
     let (base_api, hapi) = spawn_one_shot_server(|_, mut s| {
         let body = r#"{"code":-101,"message":"账号未登录"}"#;

@@ -25,6 +25,7 @@ pub struct PlayArgs {
     pub ipc: Option<String>,
     pub lua_script: Option<PathBuf>,
     pub bili_api_base: Option<String>,
+    pub max_height: Option<u32>,
     pub proxy: Option<String>,
     pub no_proxy: bool,
 }
@@ -109,7 +110,8 @@ play 选项:
   --env <path>            指定 .env 文件路径
   --ipc <addr>            指定 IPC socket / 命名管道路径
   --lua-script <path>     指定 bili-ipc.lua 路径
-  --bili-api-base <url>   覆盖 B 站 API 地址
+  --bili-api-base <url>   覆盖 B 站 API 地址（仅限测试 loopback）
+  --max-height <n>        覆盖 YouTube 选流短边上限（144..=4320）
   --proxy <url>           显式指定代理 URL
   --no-proxy              禁用代理探测（直连）
 
@@ -208,6 +210,18 @@ fn parse_play(args: &[&str]) -> Result<Command, CliError> {
                     out.lua_script = Some(PathBuf::from(next_val(flag, inline, &mut iter)?))
                 }
                 "--bili-api-base" => out.bili_api_base = Some(next_val(flag, inline, &mut iter)?),
+                "--max-height" => {
+                    let raw = next_val(flag, inline, &mut iter)?;
+                    let h: u32 = raw
+                        .parse()
+                        .map_err(|_| CliError(format!("--max-height 必须是整数: {raw}")))?;
+                    if !(144..=4320).contains(&h) {
+                        return Err(CliError(format!(
+                            "--max-height 必须在 144..=4320 范围内: {h}"
+                        )));
+                    }
+                    out.max_height = Some(h);
+                }
                 "--proxy" => out.proxy = Some(next_val(flag, inline, &mut iter)?),
                 "--no-proxy" if inline.is_none() => out.no_proxy = true,
                 _ => return Err(CliError(format!("play 未知选项: {arg}"))),

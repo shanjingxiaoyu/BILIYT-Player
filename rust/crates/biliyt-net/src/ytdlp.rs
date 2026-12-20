@@ -6,10 +6,12 @@
 use biliyt_core::yt::{extract_ytdlp_error_line, is_bot_check_stderr};
 use serde_json::Value;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DEFAULT_YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SOCKET_TIMEOUT_SECS: u64 = 8;
+/// 子进程退出/超时后等待 stdout/stderr 排空线程的上限，防止孙进程握着管道导致无限阻塞。
+const PIPE_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+const PIPE_READ_CHUNK: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub struct YtdlpConfig {
@@ -74,33 +79,52 @@ impl fmt::Display for YtdlpError {
 
 impl std::error::Error for YtdlpError {}
 
-/// 解析可用的 `yt-dlp` 路径（显式传入 → `BILIYT_YTDLP_PATH` → Unix `~/.local/bin/yt-dlp` → `PATH`）。
-///
-/// 不写死系统旧版路径（例如 `/usr/bin/yt-dlp`），调用方与测试可直接注入路径。
-pub fn discover_ytdlp_executable(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit.filter(|p| p.is_file()) {
-        return Some(p.to_path_buf());
+/// 按注入的目录与环境变量计算可用的 `yt-dlp` 路径（便于单元测试，不依赖真实 `current_exe`）：
+/// 1. `explicit`（若传入则严格校验存在性，不存在直接返回 `None`）
+/// 2. `env_override` / `BILIYT_YTDLP_PATH`（若非空则严格校验存在性，不存在直接返回 `None`）
+/// 3. `exe_dir/mpv-portable/yt-dlp(.exe)`
+/// 4. `exe_dir/yt-dlp(.exe)`
+/// 5. Unix: `home_dir/.local/bin/yt-dlp`
+/// 6. `path_var`（`PATH`）中的 `yt-dlp(.exe)`
+pub fn discover_ytdlp_in(
+    explicit: Option<&Path>,
+    env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
     }
-    if let Some(env_p) = env::var_os("BILIYT_YTDLP_PATH") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    #[cfg(unix)]
-    if let Some(home) = env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/yt-dlp");
-        if local.is_file() {
-            return Some(local);
-        }
+    if let Some(p) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return p.is_file().then(|| p.to_path_buf());
     }
     let bin_name = if cfg!(windows) {
         "yt-dlp.exe"
     } else {
         "yt-dlp"
     };
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
+    if let Some(dir) = exe_dir {
+        let portable = dir.join("mpv-portable").join(bin_name);
+        if portable.is_file() {
+            return Some(portable);
+        }
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
+        let local = home.join(".local/bin/yt-dlp");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = home_dir;
+    if let Some(pv) = path_var {
+        for dir in env::split_paths(pv) {
             let cand = dir.join(bin_name);
             if cand.is_file() {
                 return Some(cand);
@@ -108,6 +132,28 @@ pub fn discover_ytdlp_executable(explicit: Option<&Path>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 解析可用的 `yt-dlp` 路径：
+/// 显式传入 → `BILIYT_YTDLP_PATH` → exe 同级 `mpv-portable/yt-dlp(.exe)` → exe 同级 `yt-dlp(.exe)` → Unix `~/.local/bin/yt-dlp` → `PATH`。
+///
+/// 不写死系统旧版路径（例如 `/usr/bin/yt-dlp`），显式路径或环境变量指定但不存在时严格返回 `None`。
+pub fn discover_ytdlp_executable(explicit: Option<&Path>) -> Option<PathBuf> {
+    let env_override = env::var_os("BILIYT_YTDLP_PATH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = env::var_os("HOME").map(PathBuf::from);
+    let path_var = env::var_os("PATH");
+    discover_ytdlp_in(
+        explicit,
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        path_var.as_deref(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -165,25 +211,37 @@ impl YtdlpRunner {
             .spawn()
             .map_err(|e| YtdlpError::SpawnFailed(e.to_string()))?;
 
-        let mut stdout_pipe = child
+        let stdout_pipe = child
             .stdout
             .take()
             .ok_or_else(|| YtdlpError::SpawnFailed("无法获取 stdout 管道".into()))?;
-        let mut stderr_pipe = child
+        let stderr_pipe = child
             .stderr
             .take()
             .ok_or_else(|| YtdlpError::SpawnFailed("无法获取 stderr 管道".into()))?;
 
-        let out_handle = thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            buf
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let out_buf_c = Arc::clone(&out_buf);
+        let err_buf_c = Arc::clone(&err_buf);
+        let (out_done_tx, out_done_rx) = mpsc::channel();
+        let (err_done_tx, err_done_rx) = mpsc::channel();
+
+        let _ = thread::spawn(move || {
+            read_pipe_into(stdout_pipe, &out_buf_c);
+            let _ = out_done_tx.send(());
         });
-        let err_handle = thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            buf
+        let _ = thread::spawn(move || {
+            read_pipe_into(stderr_pipe, &err_buf_c);
+            let _ = err_done_tx.send(());
         });
+
+        let wait_pipes = |deadline: Instant| {
+            let rem1 = deadline.saturating_duration_since(Instant::now());
+            let _ = out_done_rx.recv_timeout(rem1);
+            let rem2 = deadline.saturating_duration_since(Instant::now());
+            let _ = err_done_rx.recv_timeout(rem2);
+        };
 
         let deadline = Instant::now() + self.config.timeout;
         let status = loop {
@@ -193,8 +251,7 @@ impl YtdlpRunner {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = out_handle.join();
-                        let _ = err_handle.join();
+                        wait_pipes(Instant::now() + PIPE_JOIN_TIMEOUT);
                         return Err(YtdlpError::Timeout(self.config.timeout));
                     }
                     thread::sleep(Duration::from_millis(15));
@@ -202,15 +259,16 @@ impl YtdlpRunner {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    wait_pipes(Instant::now() + PIPE_JOIN_TIMEOUT);
                     return Err(YtdlpError::SpawnFailed(e.to_string()));
                 }
             }
         };
 
-        let stdout_bytes = out_handle.join().unwrap_or_default();
-        let stderr_bytes = err_handle.join().unwrap_or_default();
+        // 共享有界等待上限（1s），避免孙进程仍持有管道时无限 join；超时则按已有缓冲继续返回。
+        wait_pipes(Instant::now() + PIPE_JOIN_TIMEOUT);
+        let stdout_bytes = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stderr_bytes = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
 
@@ -225,5 +283,20 @@ impl YtdlpRunner {
         }
 
         serde_json::from_str(&stdout).map_err(|e| YtdlpError::InvalidJson(e.to_string()))
+    }
+}
+
+fn read_pipe_into(mut pipe: impl Read, buf: &Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; PIPE_READ_CHUNK];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                guard.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }

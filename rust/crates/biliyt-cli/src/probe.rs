@@ -14,6 +14,42 @@ pub struct ProbeReport {
     pub notes: Vec<String>,
 }
 
+impl ProbeReport {
+    /// 判断显示器分辨率是否回退到了默认值/未实现状态（非真实屏幕探测结果）。
+    pub fn is_display_fallback(&self) -> bool {
+        is_fallback_display_source(&self.display_source)
+    }
+}
+
+pub fn is_fallback_display_source(display_source: &str) -> bool {
+    display_source.contains("默认")
+        || display_source.contains("未实现")
+        || display_source.contains("不支持")
+}
+
+/// 用 `--max-height` 覆盖选流短边上限，同步更新 `tier` 与 `summary`（保留 GPU 与刷新率等探测项）。
+pub fn apply_max_height_override(profile: &mut DeviceProfile, max_height: u32) {
+    profile.max_height = max_height;
+    profile.tier = if max_height >= 2160 {
+        "4K".to_string()
+    } else if max_height >= 1440 {
+        "2K".to_string()
+    } else if max_height >= 1080 {
+        "1080p".to_string()
+    } else {
+        format!("{max_height}p")
+    };
+    profile.summary = format!(
+        "{}x{}@{}Hz({}) → 上限 {}p(手动覆盖) | {}",
+        profile.width,
+        profile.height,
+        profile.refresh_hz,
+        profile.tier,
+        profile.max_height,
+        profile.codec_tier
+    );
+}
+
 /// 探测当前设备，探不到时如实说明并使用 core 默认 `(1920, 1080, 60)` + `[]`。
 pub fn probe_device(force_fallback: bool) -> ProbeReport {
     if force_fallback {

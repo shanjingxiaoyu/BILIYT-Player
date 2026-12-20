@@ -1,12 +1,13 @@
 //! 路径发现与 `.env` 登录态读写（严禁回显 SESSDATA）。
 
 use std::env;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// 默认 `.env` 路径：
 /// - 优先 `BILIYT_ENV_PATH`
@@ -51,6 +52,7 @@ pub fn load_sessdata(path: &Path) -> io::Result<String> {
 }
 
 pub fn parse_sessdata_from_dotenv(content: &str) -> String {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -78,7 +80,8 @@ pub fn parse_sessdata_from_dotenv(content: &str) -> String {
     String::new()
 }
 
-/// 按现版约定写入 `.env`（含说明注释 + `SESSDATA=...`，Unix 下设为 0600）。
+/// 按现版约定写入 `.env`（含说明注释 + `SESSDATA=...`）。
+/// Unix 下以 `mode(0o600)` 创建临时文件，并在已存在时显式收紧权限为 `0600`（失败直接报错，不吞）。
 pub fn save_sessdata(path: &Path, sessdata: &str) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -88,15 +91,94 @@ pub fn save_sessdata(path: &Path, sessdata: &str) -> io::Result<()> {
         sessdata.trim()
     );
     let tmp_path = path.with_extension("env.tmp");
-    fs::write(&tmp_path, body.as_bytes())?;
     #[cfg(unix)]
     {
-        let mut perms = fs::metadata(&tmp_path)?.permissions();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        // 若 tmp 文件已存在，OpenOptions::mode 不会修改旧权限，必须显式收紧且不吞错误
+        let mut perms = file.metadata()?.permissions();
         perms.set_mode(0o600);
-        let _ = fs::set_permissions(&tmp_path, perms);
+        file.set_permissions(perms)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// 校验测试用 API 基础地址覆盖仅允许 loopback（`127.0.0.1` / `::1` / `localhost`，可带端口，`http`/`https`）。
+pub fn validate_loopback_base_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return Err(format!(
+            "{label} 仅允许测试用的 loopback 地址（http/https + 127.0.0.1 / ::1 / localhost）: {trimmed}"
+        ));
+    };
+    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "{label} 仅允许测试用的 http/https loopback 地址（不支持协议 {scheme}）"
+        ));
+    }
+    let rest = &trimmed[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() {
+        return Err(format!("{label} 地址缺少主机名"));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "{label} 仅允许测试用的 loopback 地址，禁止携带 userinfo (@)"
+        ));
+    }
+
+    let is_loopback = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((host, port_part)) = after_bracket.split_once(']') else {
+            return Err(format!("{label} IPv6 地址格式无效"));
+        };
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return Err(format!("{label} 端口格式无效"));
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err(format!("{label} 端口号无效: {port_str}"));
+            }
+        }
+        host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port_str) = port_opt {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err(format!("{label} 端口号无效: {port_str}"));
+            }
+        }
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    };
+
+    if !is_loopback {
+        return Err(format!(
+            "{label} 是测试专用覆盖选项，仅允许 loopback 地址（127.0.0.1 / ::1 / localhost），拒绝: {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// 查找 mpv 可执行文件：显式入参 → `BILIYT_MPV_PATH` → 可执行同级 `mpv-portable/mpv(.exe)` → `PATH`。
@@ -128,18 +210,10 @@ pub fn discover_mpv_executable(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// 解析 yt-dlp 可执行文件：若显式传入 `--ytdlp` 或设置了 `BILIYT_YTDLP_PATH`，
-/// 严格按注入路径校验（不存在即返回 None，避免静默回退到系统/用户目录版本）；
-/// 否则委托 `biliyt_net::discover_ytdlp_executable(None)`。
+/// 解析 yt-dlp 可执行文件：委托 `biliyt_net::discover_ytdlp_executable`
+/// （显式/环境变量严格校验 → exe 同级 `mpv-portable/` → exe 同级 → `~/.local/bin/yt-dlp` → `PATH`）。
 pub fn resolve_ytdlp_executable(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    if let Some(env_p) = env::var_os("BILIYT_YTDLP_PATH").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_p);
-        return p.is_file().then_some(p);
-    }
-    biliyt_net::discover_ytdlp_executable(None)
+    biliyt_net::discover_ytdlp_executable(explicit)
 }
 
 /// 解析配置目录：显式入参 → `BILIYT_CONFIG_DIR` → 可执行文件附近的 `config` / `rust/config` → `./rust/config` → `./config`。
@@ -191,6 +265,28 @@ pub fn discover_lua_script(explicit: Option<&Path>, config_dir: &Path) -> Option
         return Some(in_cfg);
     }
     None
+}
+
+/// 按运行时配置目录模式决定 `--script=` 传入的 `bili-ipc.lua`（确保 mpv 只加载一遍）：
+/// - 若沿用用户已有 `mpv.conf` 目录，且该目录 `scripts/bili-ipc.lua` 已存在，mpv 会自动加载它，
+///   此时返回 `None` 不再显式传 `--script=`；
+/// - 否则（合并目录已排除复制 `bili-ipc.lua`，或用户目录无该脚本），走显式发现
+///   （显式 `--lua-script` → `BILIYT_LUA_SCRIPT` → exe 同级 → `source_config_dir/scripts/bili-ipc.lua`）。
+pub fn resolve_lua_script_for_config(
+    explicit: Option<&Path>,
+    runtime_config_dir: &Path,
+    source_config_dir: &Path,
+    used_existing_mpv_conf: bool,
+) -> Option<PathBuf> {
+    if used_existing_mpv_conf
+        && runtime_config_dir
+            .join("scripts")
+            .join("bili-ipc.lua")
+            .is_file()
+    {
+        return None;
+    }
+    discover_lua_script(explicit, source_config_dir)
 }
 
 /// 默认 IPC 路径：Windows 走命名管道，Unix 走进程独立 socket 避免并行冲突。

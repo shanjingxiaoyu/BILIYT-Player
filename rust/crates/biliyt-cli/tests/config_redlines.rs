@@ -79,17 +79,28 @@ vo=gpu-next
 profile-cond=get(\"video-params/gamma\") == \"hlg\"
 profile-restore=copy
 tone-mapping=bt.2390
+target-peak=800
+volume=80
+audio-exclusive=yes
+audio-spdif=ac3
+custom-future-profile-opt=yes
 cache=yes
 keep-open=yes
 hwdec=auto-safe
 ao=wasapi
+vo=null
+wasapi-exclusive-buffer=50000
+force-window=immediate
 ";
     let v = check_mpv_conf_profile_ordering(bad);
-    assert_eq!(v.len(), 4, "应抓出 4 个掉进 [HLG] 的全局选项: {v:#?}");
-    assert!(v.iter().any(|x| x.message.contains("cache") && x.line_no == 6));
-    assert!(v.iter().any(|x| x.message.contains("keep-open") && x.line_no == 7));
-    assert!(v.iter().any(|x| x.message.contains("hwdec") && x.line_no == 8));
-    assert!(v.iter().any(|x| x.message.contains("ao") && x.line_no == 9));
+    assert_eq!(v.len(), 7, "应抓出 7 个掉进 [HLG] 的已知全局选项（放行合法 profile 键）: {v:#?}");
+    assert!(v.iter().any(|x| x.message.contains("cache") && x.line_no == 11));
+    assert!(v.iter().any(|x| x.message.contains("keep-open") && x.line_no == 12));
+    assert!(v.iter().any(|x| x.message.contains("hwdec") && x.line_no == 13));
+    assert!(v.iter().any(|x| x.message.contains("ao") && x.line_no == 14));
+    assert!(v.iter().any(|x| x.message.contains("vo") && x.line_no == 15));
+    assert!(v.iter().any(|x| x.message.contains("wasapi-exclusive-buffer") && x.line_no == 16));
+    assert!(v.iter().any(|x| x.message.contains("force-window") && x.line_no == 17));
 
     let bad_headers = "\
 []
@@ -251,7 +262,10 @@ fn prepare_runtime_dir_merges_without_touching_source_and_respects_existing() {
     assert!(runtime.join("mpv.conf").is_file());
     assert!(runtime.join("input.conf").is_file());
     assert!(runtime.join("scripts/click-handler.lua").is_file());
-    assert!(runtime.join("scripts/bili-ipc.lua").is_file());
+    assert!(
+        !runtime.join("scripts/bili-ipc.lua").exists(),
+        "bili-ipc.lua 应排除复制，只走显式 --script= 加载一次"
+    );
     let merged = fs::read_to_string(runtime.join("mpv.conf")).unwrap();
     assert!(check_mpv_conf_profile_ordering(&merged).is_empty());
     assert!(merged.contains("vo=gpu-next") && merged.contains("ao=pipewire"));

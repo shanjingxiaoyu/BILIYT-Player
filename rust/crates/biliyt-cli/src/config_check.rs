@@ -1,14 +1,56 @@
 //! 配置文件红线检查器（红线 10：全局选项在首个 `[profile]` 前；红线 14：input.conf 禁绑接管键）。
 
-/// 允许出现在 `[profile]` 段头之后的选项键（元属性 + 本仓库条件 profile 实际覆盖项）。
-/// 其他任何选项出现在首个 `[profile]` 段头之后一律判为红线 10 违规。
-const PROFILE_SCOPED_KEYS: [&str; 6] = [
-    "profile-cond",
-    "profile-restore",
-    "profile-desc",
-    "tone-mapping",
-    "audio-exclusive",
-    "audio-spdif",
+/// 已知全局选项黑名单：取自 `rust/config/{mpv-common,mpv-linux,mpv-windows}.conf` 中实际出现的全局键。
+/// 这些键误放在 `[profile]` 段头之后会破坏全局行为，判为红线 10 违规；
+/// 两边都合法的键（如 `tone-mapping`、`audio-exclusive`、`audio-spdif`、`target-peak`、`volume`）
+/// 及用户自定义/其他合法 profile 键不在此名单内，直接放行。
+const GLOBAL_ONLY_KEYS: [&str; 44] = [
+    // 来自 mpv-common.conf（已排除 tone-mapping / audio-exclusive / target-peak / volume）
+    "vo",
+    "ytdl-format",
+    "target-colorspace-hint",
+    "hdr-compute-peak",
+    "dither-depth",
+    "deband",
+    "deband-iterations",
+    "deband-threshold",
+    "deband-range",
+    "hwdec",
+    "hwdec-codecs",
+    "video-sync",
+    "video-sync-max-video-change",
+    "video-sync-max-audio-change",
+    "audio-channels",
+    "audio-buffer",
+    "volume-max",
+    "cache",
+    "cache-secs",
+    "demuxer-max-bytes",
+    "demuxer-max-back-bytes",
+    "prefetch-playlist",
+    "force-window",
+    "keep-open",
+    "keep-open-pause",
+    "keepaspect",
+    "ontop",
+    "autofit-larger",
+    "sub-auto",
+    "sub-file-paths",
+    "osd-duration",
+    "osd-font-size",
+    "osd-bar-h",
+    "osd-playing-msg",
+    "osd-level",
+    "screenshot-format",
+    "screenshot-directory",
+    "screenshot-high-bit-depth",
+    "screenshot-tag-colorspace",
+    "save-position-on-quit",
+    "msg-level",
+    // 来自 mpv-linux.conf / mpv-windows.conf
+    "gpu-api",
+    "ao",
+    "wasapi-exclusive-buffer",
 ];
 
 /// 由 `scripts/click-handler.lua` 接管的按键，禁止出现在 `input.conf` 有效绑定中（红线 14）。
@@ -67,11 +109,11 @@ pub fn check_mpv_conf_profile_ordering(content: &str) -> Vec<ConfigViolation> {
                 continue;
             }
             if let Some(prof) = &current_profile {
-                if !PROFILE_SCOPED_KEYS.contains(&key.as_str()) {
+                if GLOBAL_ONLY_KEYS.contains(&key.as_str()) {
                     violations.push(ConfigViolation {
                         line_no,
                         message: format!(
-                            "红线 10 违规：选项 `{key}` 写在 profile [{prof}] 段头之后，将被吞进该 profile"
+                            "红线 10 违规：全局选项 `{key}` 写在 profile [{prof}] 段头之后，将被吞进该 profile"
                         ),
                     });
                 }
@@ -82,11 +124,11 @@ pub fn check_mpv_conf_profile_ordering(content: &str) -> Vec<ConfigViolation> {
                 .next()
                 .unwrap_or(line)
                 .to_ascii_lowercase();
-            if !PROFILE_SCOPED_KEYS.contains(&key.as_str()) {
+            if GLOBAL_ONLY_KEYS.contains(&key.as_str()) {
                 violations.push(ConfigViolation {
                     line_no,
                     message: format!(
-                        "红线 10 违规：无值选项 `{key}` 写在 profile 段头之后"
+                        "红线 10 违规：无值全局选项 `{key}` 写在 profile 段头之后"
                     ),
                 });
             }

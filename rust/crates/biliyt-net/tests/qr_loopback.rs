@@ -176,4 +176,29 @@ fn qr_login_url_fallback_expired_and_http_error() {
     );
     assert!(qr3.start().is_err());
     herr.join().unwrap();
+
+    // HTTP 412 with JSON body -> preserve JSON code/message instead of bare HTTP 412
+    let (base_412, h412) = spawn_qr_server(1, |_, _, mut s| {
+        let body = r#"{"code":-412,"message":"请求被拦截"}"#;
+        let resp = format!(
+            "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let mut qr4 = QrLogin::new(
+        BiliQrTransport::new(BiliQrConfig {
+            base_url: base_412,
+            timeout: Duration::from_secs(2),
+            timeout_retries: 0,
+        })
+        .unwrap(),
+    );
+    let err_412 = qr4.start().unwrap_err();
+    h412.join().unwrap();
+    assert!(
+        err_412.contains("-412") || err_412.contains("请求被拦截"),
+        "expected JSON error details from HTTP 412, got: {err_412}"
+    );
 }

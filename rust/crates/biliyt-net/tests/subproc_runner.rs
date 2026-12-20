@@ -2,13 +2,14 @@
 mod unix_subproc_tests {
     use biliyt_core::mpv::{MpvLaunch, MpvMode, MPV_OUTPUT_TAIL_MAX};
     use biliyt_net::{
-        discover_ytdlp_executable, MpvProcess, MpvSpawnError, YtdlpConfig, YtdlpError, YtdlpRunner,
+        discover_ytdlp_executable, discover_ytdlp_in, MpvProcess, MpvSpawnError, YtdlpConfig,
+        YtdlpError, YtdlpRunner,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(1);
 
@@ -225,8 +226,8 @@ exit 1
     }
 
     #[test]
-    fn mpv_never_passes_log_file_redline() {
-        let dir = TempDirGuard::new("mpv_redline");
+    fn mpv_log_file_respects_caller_and_raw_cmd_rejects() {
+        let dir = TempDirGuard::new("mpv_log_file");
         let args_log = dir.path().join("mpv_args.txt");
         let script = write_script(
             dir.path(),
@@ -240,32 +241,186 @@ exit 0
             ),
         );
 
-        let launch = MpvLaunch {
+        // log_file = None -> argv must NOT contain --log-file
+        let launch_silent = MpvLaunch {
             player: script.to_string_lossy().into_owned(),
             url: "https://cdn.example/v.m4s".into(),
             title: "Test".into(),
             config_dir: "/tmp/conf".into(),
             ipc: "/tmp/mpv.sock".into(),
-            log_file: Some("/tmp/MUST_NEVER_BE_PASSED.log".into()),
+            log_file: None,
             lua_script: None,
             mode: MpvMode::BiliDirect {
                 sessdata: "FAKE_SESSDATA_NO_LOG".into(),
                 audio_url: None,
             },
         };
-
-        let exit = MpvProcess::spawn(&launch).unwrap().wait().unwrap();
+        let exit = MpvProcess::spawn(&launch_silent).unwrap().wait().unwrap();
         assert_eq!(exit.exit_code, 0);
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert!(!recorded.contains("--log-file"));
-        assert!(!recorded.contains("MUST_NEVER_BE_PASSED"));
 
-        // Direct raw command containing --log-file must be rejected
+        // log_file = Some(...) -> argv passes --log-file=... through (dev mode)
+        let mut launch_dev = launch_silent;
+        launch_dev.log_file = Some("/tmp/dev-mpv.log".into());
+        let exit_dev = MpvProcess::spawn(&launch_dev).unwrap().wait().unwrap();
+        assert_eq!(exit_dev.exit_code, 0);
+        let recorded_dev = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded_dev.lines().any(|l| l == "--log-file=/tmp/dev-mpv.log"));
+
+        // Direct raw command containing --log-file must still be rejected
         let raw_err = MpvProcess::spawn_raw_cmd(&[
             script.to_string_lossy().into_owned(),
             "--log-file=/tmp/bad.log".into(),
         ])
         .unwrap_err();
         assert!(matches!(raw_err, MpvSpawnError(_)));
+    }
+
+    #[test]
+    fn discover_ytdlp_portable_priority_and_strict_explicit() {
+        let dir = TempDirGuard::new("ytdlp_discover");
+        let exe_dir = dir.path().join("exe");
+        let portable_dir = exe_dir.join("mpv-portable");
+        let home_dir = dir.path().join("home");
+        let home_bin = home_dir.join(".local/bin");
+        let path_dir = dir.path().join("sysbin");
+        fs::create_dir_all(&portable_dir).unwrap();
+        fs::create_dir_all(&home_bin).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        let explicit_ok = dir.path().join("explicit-yt-dlp");
+        let env_ok = dir.path().join("env-yt-dlp");
+        let portable = portable_dir.join("yt-dlp");
+        let sibling = exe_dir.join("yt-dlp");
+        let home_yt = home_bin.join("yt-dlp");
+        let path_yt = path_dir.join("yt-dlp");
+        for f in [&explicit_ok, &env_ok, &portable, &sibling, &home_yt, &path_yt] {
+            fs::write(f, "#!/bin/sh\n").unwrap();
+        }
+        let path_var = path_dir.as_os_str();
+
+        // 显式路径不存在：严格返回 None，不回退
+        let missing = dir.path().join("no-such-ytdlp");
+        assert_eq!(
+            discover_ytdlp_in(
+                Some(&missing),
+                Some(&env_ok),
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_var),
+            ),
+            None
+        );
+        // 环境变量路径不存在：严格返回 None，不回退
+        assert_eq!(
+            discover_ytdlp_in(
+                None,
+                Some(&missing),
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_var),
+            ),
+            None
+        );
+        // 优先级：explicit > env > mpv-portable > sibling > ~/.local/bin > PATH
+        assert_eq!(
+            discover_ytdlp_in(Some(&explicit_ok), Some(&env_ok), Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(explicit_ok)
+        );
+        assert_eq!(
+            discover_ytdlp_in(None, Some(&env_ok), Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(env_ok)
+        );
+        assert_eq!(
+            discover_ytdlp_in(None, None, Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(portable.clone())
+        );
+        fs::remove_file(&portable).unwrap();
+        assert_eq!(
+            discover_ytdlp_in(None, None, Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(sibling.clone())
+        );
+        fs::remove_file(&sibling).unwrap();
+        assert_eq!(
+            discover_ytdlp_in(None, None, Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(home_yt.clone())
+        );
+        fs::remove_file(&home_yt).unwrap();
+        assert_eq!(
+            discover_ytdlp_in(None, None, Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            Some(path_yt)
+        );
+    }
+
+    #[test]
+    fn grandchild_holding_pipes_does_not_hang_ytdlp_or_mpv() {
+        let dir = TempDirGuard::new("grandchild_pipes");
+
+        // 1) yt-dlp: grandchild sleeps holding stdout/stderr while parent exits after emitting JSON
+        let ytdlp_bg_exit = write_script(
+            dir.path(),
+            "fake-ytdlp-grandchild-ok",
+            r#"#!/bin/sh
+sleep 5 &
+echo '{"id":"fast_exit"}'
+exit 0
+"#,
+        );
+        let t0 = Instant::now();
+        let val = YtdlpRunner::new(&ytdlp_bg_exit)
+            .fetch_json("https://youtu.be/fast", None, &[])
+            .expect("should preserve JSON already read before join timeout");
+        let elapsed_ok = t0.elapsed();
+        assert_eq!(val["id"], "fast_exit");
+        assert!(
+            elapsed_ok < Duration::from_secs(3),
+            "ytdlp fetch_json blocked waiting for grandchild: {elapsed_ok:?}"
+        );
+
+        // 2) yt-dlp: timeout kills direct child while grandchild holds stdout/stderr for 5s
+        let ytdlp_bg_timeout = write_script(
+            dir.path(),
+            "fake-ytdlp-grandchild-timeout",
+            r#"#!/bin/sh
+sleep 5 &
+sleep 5
+"#,
+        );
+        let mut cfg = YtdlpConfig::new(&ytdlp_bg_timeout);
+        cfg.timeout = Duration::from_millis(120);
+        let t1 = Instant::now();
+        let err = YtdlpRunner::with_config(cfg)
+            .fetch_json("https://youtu.be/slow", None, &[])
+            .unwrap_err();
+        let elapsed_to = t1.elapsed();
+        assert!(matches!(err, YtdlpError::Timeout(_)));
+        assert!(
+            elapsed_to < Duration::from_secs(3),
+            "ytdlp timeout blocked waiting for grandchild: {elapsed_to:?}"
+        );
+
+        // 3) mpv: grandchild holds merged stdout/stderr for 5s after parent exits
+        let mpv_bg = write_script(
+            dir.path(),
+            "fake-mpv-grandchild",
+            r#"#!/bin/sh
+sleep 5 &
+echo "Playing: quick.mp4"
+exit 0
+"#,
+        );
+        let t2 = Instant::now();
+        let exit = MpvProcess::spawn_raw_cmd(&[mpv_bg.to_string_lossy().into_owned()])
+            .unwrap()
+            .wait()
+            .unwrap();
+        let elapsed_mpv = t2.elapsed();
+        assert_eq!(exit.exit_code, 0);
+        assert!(exit.tail.iter().any(|l| l.contains("Playing: quick.mp4")));
+        assert!(
+            elapsed_mpv < Duration::from_secs(3),
+            "mpv wait blocked waiting for grandchild: {elapsed_mpv:?}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! 全程绝不向 stdout/stderr 回显 SESSDATA。
 
 use crate::cli::LoginArgs;
-use crate::env_store::{resolve_env_path, save_sessdata};
+use crate::env_store::{resolve_env_path, save_sessdata, validate_loopback_base_url};
 use biliyt_core::qr::{PollOutcome, QrLogin, QrTransport, STATUS_SCANNED, STATUS_SUCCESS, STATUS_WAIT_SCAN};
 use biliyt_net::{BiliQrConfig, BiliQrTransport};
 use std::env;
@@ -91,7 +91,13 @@ pub fn run_login(args: &LoginArgs) -> i32 {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        cfg.base_url = base;
+        match validate_loopback_base_url(&base, "BILIYT_PASSPORT_BASE/--passport-base") {
+            Ok(valid) => cfg.base_url = valid,
+            Err(msg) => {
+                eprintln!("[!] {msg}");
+                return 1;
+            }
+        }
     }
 
     let transport = match BiliQrTransport::new(cfg) {

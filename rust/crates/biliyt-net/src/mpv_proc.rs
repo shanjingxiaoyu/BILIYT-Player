@@ -2,7 +2,9 @@
 //!
 //! 对照 `legacy/bili_clipboard_dolby.py` 的 `launch_player` 与 `_drain_mpv_output`：
 //! - 使用单一合并管道同时接管 `stdout` 与 `stderr`，后台线程持续读取至 EOF，防止管道写满阻塞 mpv。
-//! - 严禁向 mpv 传递 `--log-file`（即使传入的 `MpvLaunch.log_file` 非空也会强制剥离）。
+//! - `MpvProcess::spawn` 尊重调用方填入的 `MpvLaunch.log_file`（红线 22：决定权在组装层，发布版填 `None` 静默，
+//!   仅开发态显式传 `Some` 时透传 `--log-file`）；`spawn_raw_cmd` 保留 `--log-file` 拦截。
+//! - 退出回收排空线程时带超时上限（1s），防止孙进程握着管道导致 `wait()` 无限挂起。
 //! - 按 `\r` 和 `\n` 切分行（兼容 mpv `AV: ...` 进度回写），丢弃空行与进度行，保留末尾最多 50 行，
 //!   并在退出时复用 `biliyt_core::mpv::format_early_exit_report` 生成早期报错摘要。
 
@@ -14,9 +16,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -26,6 +28,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const READ_CHUNK_SIZE: usize = 4096;
 const MAX_LINE_BYTES: usize = 64 * 1024;
+/// 子进程退出后等待合并管道排空线程结束的上限，避免孙进程持有管道时无限挂起。
+const DRAIN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct MpvSpawnError(pub String);
@@ -50,7 +54,7 @@ pub struct MpvProcess {
     child: Child,
     start_time: Instant,
     tail: Arc<Mutex<VecDeque<String>>>,
-    drain_handle: Option<JoinHandle<()>>,
+    drain_done_rx: Option<mpsc::Receiver<()>>,
 }
 
 impl fmt::Debug for MpvProcess {
@@ -63,27 +67,26 @@ impl fmt::Debug for MpvProcess {
 }
 
 impl MpvProcess {
-    /// 根据 `MpvLaunch` 启动 mpv，强制剥离 `--log-file` 并合并排空 stdout+stderr。
+    /// 根据 `MpvLaunch` 启动 mpv 并合并排空 stdout+stderr。
+    /// 尊重调用方填入的 `launch.log_file`（`None` 时绝无 `--log-file`，`Some` 时按红线 22 开发态透传）。
     pub fn spawn(launch: &MpvLaunch) -> Result<Self, MpvSpawnError> {
-        let mut sanitized = launch.clone();
-        sanitized.log_file = None;
-        let cmd_vec = sanitized.build_cmd();
-        // 二次防线：过滤任何可能残留的 --log-file 参数
-        let filtered: Vec<String> = cmd_vec
-            .into_iter()
-            .filter(|arg| arg != "--log-file" && !arg.starts_with("--log-file="))
-            .collect();
-        Self::spawn_raw_cmd(&filtered)
+        let cmd_vec = launch.build_cmd();
+        Self::spawn_raw_cmd_inner(&cmd_vec, true)
     }
 
-    /// 供原型/测试使用的原始命令启动入口（同样强制拦截 `--log-file`）。
+    /// 供原型/测试使用的原始命令启动入口（强制拦截 `--log-file`）。
     pub fn spawn_raw_cmd(cmd_args: &[String]) -> Result<Self, MpvSpawnError> {
+        Self::spawn_raw_cmd_inner(cmd_args, false)
+    }
+
+    fn spawn_raw_cmd_inner(cmd_args: &[String], allow_log_file: bool) -> Result<Self, MpvSpawnError> {
         let Some((program, args)) = cmd_args.split_first() else {
             return Err(MpvSpawnError("命令行不能为空".into()));
         };
-        if args
-            .iter()
-            .any(|a| a == "--log-file" || a.starts_with("--log-file="))
+        if !allow_log_file
+            && args
+                .iter()
+                .any(|a| a == "--log-file" || a.starts_with("--log-file="))
         {
             return Err(MpvSpawnError("安全红线禁止向 mpv 传递 --log-file".into()));
         }
@@ -112,16 +115,20 @@ impl MpvProcess {
 
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(MPV_OUTPUT_TAIL_MAX)));
         let tail_clone = Arc::clone(&tail);
-        let drain_handle = thread::Builder::new()
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::Builder::new()
             .name("biliyt-mpv-drain".into())
-            .spawn(move || drain_pipe(reader, &tail_clone))
+            .spawn(move || {
+                drain_pipe(reader, &tail_clone);
+                let _ = done_tx.send(());
+            })
             .map_err(|e| MpvSpawnError(format!("启动输出排空线程失败: {e}")))?;
 
         Ok(Self {
             child,
             start_time,
             tail,
-            drain_handle: Some(drain_handle),
+            drain_done_rx: Some(done_rx),
         })
     }
 
@@ -152,11 +159,11 @@ impl MpvProcess {
         format_early_exit_report(&tail, exit_code, self.elapsed_secs())
     }
 
-    /// 等待子进程结束并回收排空线程，返回完整退出摘要。
+    /// 等待子进程结束并有界等待排空线程（1s），超时则放弃等待、按已收集输出继续返回。
     pub fn wait(mut self) -> io::Result<MpvExit> {
         let status = self.child.wait()?;
-        if let Some(handle) = self.drain_handle.take() {
-            let _ = handle.join();
+        if let Some(rx) = self.drain_done_rx.take() {
+            let _ = rx.recv_timeout(DRAIN_JOIN_TIMEOUT);
         }
         let elapsed_secs = self.start_time.elapsed().as_secs_f64();
         let exit_code = status.code().map(i64::from).unwrap_or(-1);

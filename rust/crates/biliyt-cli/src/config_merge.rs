@@ -196,21 +196,34 @@ fn default_runtime_config_root(source_dir: &Path) -> PathBuf {
     env::temp_dir().join("biliyt-cli").join(tag)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+/// 复制配置 `scripts/` 子目录时排除 `bili-ipc.lua`：
+/// 该脚本统一由 `--script=` 显式传入（保住 exe 同级优先语义），避免 mpv 从
+/// `config-dir/scripts/` 自动加载一遍再被 `--script=` 加载第二遍。
+const EXCLUDED_RUNTIME_SCRIPTS: [&str; 1] = ["bili-ipc.lua"];
+
+fn copy_dir_recursive(src: &Path, dst: &Path, exclude_names: &[&str]) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("创建运行时目录失败 ({}): {e}", dst.display()))?;
     for entry in fs::read_dir(src)
         .map_err(|e| format!("读取配置子目录失败 ({}): {e}", src.display()))?
     {
         let entry = entry.map_err(|e| format!("枚举目录项失败 ({}): {e}", src.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(&name);
         let ty = entry
             .file_type()
             .map_err(|e| format!("获取文件类型失败 ({}): {e}", src_path.display()))?;
         if ty.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path, &[])?;
         } else if ty.is_file() || ty.is_symlink() {
+            if exclude_names
+                .iter()
+                .any(|ex| name_str.eq_ignore_ascii_case(ex))
+            {
+                continue;
+            }
             fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "复制配置文件失败 ({} -> {}): {e}",
@@ -292,7 +305,7 @@ pub fn prepare_runtime_config_dir(
     let scripts_src = source_dir.join("scripts");
     if scripts_src.is_dir() {
         let scripts_dst = runtime_dir.join("scripts");
-        copy_dir_recursive(&scripts_src, &scripts_dst)?;
+        copy_dir_recursive(&scripts_src, &scripts_dst, &EXCLUDED_RUNTIME_SCRIPTS)?;
     }
 
     Ok(PreparedConfigDir {
