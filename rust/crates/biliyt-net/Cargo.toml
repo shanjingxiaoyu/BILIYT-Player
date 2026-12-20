@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 biliyt-core = { path = "../biliyt-core" }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
