@@ -121,15 +121,24 @@ impl LinkDeduper {
     }
 }
 
-/// 解析命令行参数里的 `biliyt://open?url=...`，只放行 `http(s)://`，
-/// 返回 `(是否含协议参数, 合法 URL)`。
+/// `biliyt://` 协议唤起参数：目标链接与「油猴脚本是否已在页面同步暂停视频」标志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolLaunch {
+    pub url: String,
+    pub page_paused: bool,
+}
+
+/// 解析命令行参数里的 `biliyt://open?url=...[&paused=1]`，只放行 `http(s)://`，
+/// 返回 `(是否含协议参数, 合法唤起参数)`。
 ///
 /// 对照 `bili_yt_player.pyw::_parse_protocol_url`：
 /// - 总是跳过 `argv[0]`
 /// - 大小写不敏感匹配 `biliyt://` 与 `http(s)://`
 /// - 畸形 IPv6 authority（如 `biliyt://[::1`）安全拒绝而不 panic
-/// - 首条不合格但后续参数合格时继续扫描并返回有效 URL
-pub fn parse_protocol_url<S: AsRef<str>>(argv: &[S]) -> (bool, Option<String>) {
+/// - 首条不合格但后续参数合格时继续扫描并返回有效参数
+/// - `page_paused` 仅在**产出有效 URL 的那一个参数**的外层 query 中，`paused` 恰好等于 `"1"` 时为真；
+///   复用 [`extract_query_param`]，取第一个非空值
+pub fn parse_protocol_launch<S: AsRef<str>>(argv: &[S]) -> (bool, Option<ProtocolLaunch>) {
     let mut saw_proto = false;
     for arg in argv.iter().skip(1) {
         let arg = arg.as_ref();
@@ -151,11 +160,28 @@ pub fn parse_protocol_url<S: AsRef<str>>(argv: &[S]) -> (bool, Option<String>) {
         if let Some(raw) = extract_query_param(query, "url") {
             let unquoted = percent_decode(&raw, false).trim().to_string();
             if has_http_scheme(&unquoted) {
-                return (true, Some(unquoted));
+                // extract_query_param 取第一个非空值且键名精确匹配（大小写敏感）
+                let page_paused = extract_query_param(query, "paused").as_deref() == Some("1");
+                return (
+                    true,
+                    Some(ProtocolLaunch {
+                        url: unquoted,
+                        page_paused,
+                    }),
+                );
             }
         }
     }
     (saw_proto, None)
+}
+
+/// 解析命令行参数里的 `biliyt://open?url=...`，只放行 `http(s)://`，
+/// 返回 `(是否含协议参数, 合法 URL)`。
+///
+/// 对照 `bili_yt_player.pyw::_parse_protocol_url`；现为 [`parse_protocol_launch`] 的薄包装。
+pub fn parse_protocol_url<S: AsRef<str>>(argv: &[S]) -> (bool, Option<String>) {
+    let (saw_proto, launch) = parse_protocol_launch(argv);
+    (saw_proto, launch.map(|l| l.url))
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -452,6 +478,114 @@ mod tests {
         assert_eq!(
             parse_protocol_url(&["BiliYTPlayer.exe", "biliyt://中文?url=https://example.com"]),
             (true, Some("https://example.com".into()))
+        );
+    }
+
+    #[test]
+    fn protocol_launch_paused_flag_strict_parsing() {
+        let base = "https://www.bilibili.com/video/BV1xx411c7mD?p=2";
+        let enc = "https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD%3Fp%3D2";
+
+        // 1) 恰好 paused=1 -> true
+        assert_eq!(
+            parse_protocol_launch(&[
+                "BiliYTPlayer.exe",
+                &format!("biliyt://open?url={enc}&paused=1"),
+            ]),
+            (
+                true,
+                Some(ProtocolLaunch {
+                    url: base.into(),
+                    page_paused: true,
+                })
+            )
+        );
+        // paused=1 放在 url 之前同样有效
+        assert_eq!(
+            parse_protocol_launch(&[
+                "BiliYTPlayer.exe",
+                &format!("biliyt://open?paused=1&url={enc}"),
+            ]),
+            (
+                true,
+                Some(ProtocolLaunch {
+                    url: base.into(),
+                    page_paused: true,
+                })
+            )
+        );
+
+        // 2) 不带 paused 或各种非法取值 -> 一律 false 且链接照常返回
+        for suffix in [
+            "",
+            "&paused=0",
+            "&paused=2",
+            "&paused=true",
+            "&paused=yes",
+            "&paused=",
+            "&paused",
+            "&PAUSED=1",
+            "#paused=1",
+        ] {
+            let arg = format!("biliyt://open?url={enc}{suffix}");
+            assert_eq!(
+                parse_protocol_launch(&["BiliYTPlayer.exe", &arg]),
+                (
+                    true,
+                    Some(ProtocolLaunch {
+                        url: base.into(),
+                        page_paused: false,
+                    })
+                ),
+                "case {suffix:?} must produce page_paused=false"
+            );
+        }
+
+        // 3) paused=1 藏在编码后的内层 URL 里 -> false
+        let inner_with_paused =
+            "https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD%3Fpaused%3D1";
+        assert_eq!(
+            parse_protocol_launch(&[
+                "BiliYTPlayer.exe",
+                &format!("biliyt://open?url={inner_with_paused}"),
+            ]),
+            (
+                true,
+                Some(ProtocolLaunch {
+                    url: "https://www.bilibili.com/video/BV1xx411c7mD?paused=1".into(),
+                    page_paused: false,
+                })
+            )
+        );
+
+        // 4) 前一个参数不合格但带 paused=1，后一个合格但不带 -> 必须为 false
+        assert_eq!(
+            parse_protocol_launch(&[
+                "BiliYTPlayer.exe",
+                "biliyt://open?url=file:///etc/passwd&paused=1",
+                &format!("biliyt://open?url={enc}"),
+            ]),
+            (
+                true,
+                Some(ProtocolLaunch {
+                    url: base.into(),
+                    page_paused: false,
+                })
+            )
+        );
+        assert_eq!(
+            parse_protocol_launch(&[
+                "BiliYTPlayer.exe",
+                "biliyt://[::1?url=https://bad.invalid&paused=1",
+                &format!("biliyt://open?url={enc}"),
+            ]),
+            (
+                true,
+                Some(ProtocolLaunch {
+                    url: base.into(),
+                    page_paused: false,
+                })
+            )
         );
     }
 }

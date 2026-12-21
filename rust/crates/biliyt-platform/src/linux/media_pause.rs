@@ -1,24 +1,26 @@
 //! Linux MPRIS 浏览器媒体暂停（实现 [`MediaPause`]）。
 //!
 //! 通过 `dbus-send --session` 子进程实现（不引入 `zbus`）：
-//! - 无 `DBUS_SESSION_BUS_ADDRESS`、无服务、命令失败或超时一律静默返回 `false`；
+//! - 无 `DBUS_SESSION_BUS_ADDRESS`、ListNames 失败或单个 Pause 失败均如实写入 [`MediaPauseReport`]，不再静默吞错；
 //! - 严格过滤目标名，仅暂停浏览器类 MPRIS（`firefox` / `chrome` / `google-chrome` /
 //!   `chromium` / `brave` / `edge` / `microsoft-edge` / `opera` / `vivaldi` / `zen`，
 //!   兼容 `.instance...` 后缀与频道后缀）；**绝不**暂停 `mpv`、`VLC`、`Spotify` 等独立播放器；
-//! - 先查询 `PlaybackStatus`，仅对 `"Playing"` 发送 `Pause`；
+//! - 对所有命中的浏览器 MPRIS 会话无条件发 `Pause`（幂等，对已暂停的会话无害），
+//!   不再前置查询 `PlaybackStatus`；
 //! - 每次调用叠加 `dbus-send --reply-timeout` 与 runner 超时双保险。
 
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::linux::cmd::{CommandRunner, ProcessCommandRunner};
-use crate::traits::MediaPause;
+use crate::linux::cmd::{CmdOutput, CommandRunner, ProcessCommandRunner};
+use crate::traits::{MediaPause, MediaPauseReport};
 
 /// `dbus-send` 协议级应答超时（毫秒）。
 const DBUS_REPLY_TIMEOUT_MS: &str = "1000";
 /// 外部命令 runner 超时（双保险，略大于 `--reply-timeout`）。
 const DEFAULT_RUNNER_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ERROR_SUMMARY_CHARS: usize = 120;
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 
@@ -74,57 +76,34 @@ impl LinuxMediaPause {
         }
     }
 
-    fn list_names(&self) -> Vec<String> {
+    fn list_names(&self) -> Result<Vec<String>, String> {
         let reply_arg = format!("--reply-timeout={DBUS_REPLY_TIMEOUT_MS}");
-        let Ok(out) = self.runner.run_simple(
-            "dbus-send",
-            &[
-                "--session",
-                "--print-reply",
-                &reply_arg,
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.ListNames",
-            ],
-            self.timeout,
-        ) else {
-            return Vec::new();
-        };
+        let out = self
+            .runner
+            .run_simple(
+                "dbus-send",
+                &[
+                    "--session",
+                    "--print-reply",
+                    &reply_arg,
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.ListNames",
+                ],
+                self.timeout,
+            )
+            .map_err(|err| format!("ListNames 调用失败：{err}"))?;
         if !out.success() {
-            return Vec::new();
+            return Err(format!("ListNames 失败：{}", format_cmd_failure(&out)));
         }
-        parse_dbus_string_array(&out.stdout_lossy())
+        Ok(parse_dbus_string_array(&out.stdout_lossy()))
     }
 
-    fn is_playing(&self, service_name: &str) -> bool {
+    fn send_pause(&self, service_name: &str) -> Result<(), String> {
         let reply_arg = format!("--reply-timeout={DBUS_REPLY_TIMEOUT_MS}");
         let dest_arg = format!("--dest={service_name}");
-        let Ok(out) = self.runner.run_simple(
-            "dbus-send",
-            &[
-                "--session",
-                "--print-reply",
-                &reply_arg,
-                &dest_arg,
-                "/org/mpris/MediaPlayer2",
-                "org.freedesktop.DBus.Properties.Get",
-                "string:org.mpris.MediaPlayer2.Player",
-                "string:PlaybackStatus",
-            ],
-            self.timeout,
-        ) else {
-            return false;
-        };
-        if !out.success() {
-            return false;
-        }
-        parse_playback_status(&out.stdout_lossy()).as_deref() == Some("Playing")
-    }
-
-    fn send_pause(&self, service_name: &str) -> bool {
-        let reply_arg = format!("--reply-timeout={DBUS_REPLY_TIMEOUT_MS}");
-        let dest_arg = format!("--dest={service_name}");
-        self.runner
+        let out = self
+            .runner
             .run_simple(
                 "dbus-send",
                 &[
@@ -137,28 +116,46 @@ impl LinuxMediaPause {
                 ],
                 self.timeout,
             )
-            .is_ok_and(|out| out.success())
+            .map_err(|err| format!("dbus-send 调用失败：{err}"))?;
+        if !out.success() {
+            return Err(format_cmd_failure(&out));
+        }
+        Ok(())
     }
 }
 
 impl MediaPause for LinuxMediaPause {
-    fn pause_browser_media(&self) -> bool {
+    fn pause_browser_media(&self) -> MediaPauseReport {
         if !(self.has_session_bus)() {
-            return false;
+            return MediaPauseReport::Unavailable {
+                reason: "未检测到 D-Bus 会话总线".to_string(),
+            };
         }
-        let mut paused_any = false;
-        for name in self.list_names() {
-            if !is_browser_mpris_name(&name) {
-                continue;
-            }
-            if !self.is_playing(&name) {
-                continue;
-            }
-            if self.send_pause(&name) {
-                paused_any = true;
+        let names = match self.list_names() {
+            Ok(list) => list,
+            Err(reason) => return MediaPauseReport::Unavailable { reason },
+        };
+        let browser_names: Vec<String> = names
+            .into_iter()
+            .filter(|name| is_browser_mpris_name(name))
+            .collect();
+        if browser_names.is_empty() {
+            return MediaPauseReport::NoBrowserSession;
+        }
+        let mut targets = Vec::new();
+        let mut failures = Vec::new();
+        for name in browser_names {
+            let short = short_mpris_name(&name).to_string();
+            match self.send_pause(&name) {
+                Ok(()) => targets.push(short),
+                Err(reason) => failures.push((short, reason)),
             }
         }
-        paused_any
+        MediaPauseReport::Paused { targets, failures }
+    }
+
+    fn is_idempotent(&self) -> bool {
+        true
     }
 }
 
@@ -188,19 +185,32 @@ pub fn parse_dbus_string_array(output: &str) -> Vec<String> {
     names
 }
 
-/// 从 `dbus-send --print-reply` 的 `Properties.Get PlaybackStatus` 输出中提取状态字符串。
-pub fn parse_playback_status(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let body = trimmed
-            .strip_prefix("variant")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        if let Some(after_type) = body.strip_prefix("string ") {
-            return extract_quoted(after_type.trim());
-        }
+fn short_mpris_name(name: &str) -> &str {
+    name.strip_prefix(MPRIS_PREFIX).unwrap_or(name)
+}
+
+fn format_cmd_failure(out: &CmdOutput) -> String {
+    let code = out
+        .status
+        .map(|c| format!("exit={c}"))
+        .unwrap_or_else(|| "被信号终止".to_string());
+    let stderr_summary = summarize_text(&out.stderr_lossy(), MAX_ERROR_SUMMARY_CHARS);
+    if stderr_summary.is_empty() {
+        code
+    } else {
+        format!("{code}: {stderr_summary}")
     }
-    None
+}
+
+fn summarize_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
 }
 
 fn extract_quoted(s: &str) -> Option<String> {

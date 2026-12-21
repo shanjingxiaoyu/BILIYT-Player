@@ -43,11 +43,11 @@ use biliyt_platform::win::{
 use biliyt_platform::{
     filter_owned_mpv_pids, resolve_proxy_with, ActivationMessage, ClipboardCapability,
     ClipboardWatcher, CredentialStore, DepCheckRequest, DepChecker, HardwareProbe, MediaPause,
-    MpvCommand, MpvEventRead, MpvIpc, PlatformError, ProcessGuard, ProtocolRegistrar,
-    ProtocolRegistrationStatus, ProxySource, Sessdata, SingleInstance, SingleInstanceOutcome,
-    SystemProxy, WindowsClipboard, WindowsDepChecker, WindowsHardwareProbe, WindowsMediaPause,
-    WindowsMpvIpc, WindowsProcessGuard, WindowsProtocolRegistrar, WindowsSingleInstance,
-    WindowsSystemProxy,
+    MediaPauseReport, MpvCommand, MpvEventRead, MpvIpc, PlatformError, ProcessGuard,
+    ProtocolRegistrar, ProtocolRegistrationStatus, ProxySource, Sessdata, SingleInstance,
+    SingleInstanceOutcome, SystemProxy, WindowsClipboard, WindowsDepChecker, WindowsHardwareProbe,
+    WindowsMediaPause, WindowsMpvIpc, WindowsProcessGuard, WindowsProtocolRegistrar,
+    WindowsSingleInstance, WindowsSystemProxy,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -956,6 +956,7 @@ fn single_instance_primary_secondary_forward_bad_payload_and_reacquire() {
     // 1) 转发 OpenUrl 与 ShowWindow
     let url_msg = ActivationMessage::OpenUrl {
         url: "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+        page_paused: false,
     };
     secondary.forward_activation(&url_msg).unwrap();
     assert_eq!(
@@ -992,6 +993,7 @@ fn single_instance_primary_secondary_forward_bad_payload_and_reacquire() {
     // 坏消息之后仍能正常接收下一条合法消息
     let after_bad = ActivationMessage::OpenUrl {
         url: "https://youtu.be/dQw4w9WgXcQ".to_string(),
+        page_paused: false,
     };
     secondary.forward_activation(&after_bad).unwrap();
     assert_eq!(
@@ -1253,8 +1255,11 @@ fn media_pause_assembles_extended_down_then_up_without_sending_real_key() {
     );
 
     let mut recorded = Vec::new();
-    let ok = pause_browser_media_with(|ev| recorded.push(ev));
-    assert!(ok);
+    let report = pause_browser_media_with(|ev| recorded.push(ev));
+    assert!(matches!(report, MediaPauseReport::SentUnconfirmed { .. }));
+    let log = report.format_log(false);
+    assert!(log.contains("无法确认"), "unexpected log: {log}");
+    assert!(!WindowsMediaPause::new().is_idempotent());
     assert_eq!(recorded, seq);
 }
 

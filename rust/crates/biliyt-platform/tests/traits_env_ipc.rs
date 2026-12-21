@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use biliyt_core::link::ProtocolLaunch;
 use biliyt_core::proxy::ProxyKind;
 use biliyt_platform::{
     acquire_or_forward_activation, decode_activation_message, decode_mpv_event_line,
@@ -15,11 +16,11 @@ use biliyt_platform::{
     parse_sessdata_from_dotenv, paths_match_executable, read_activation_message, resolve_env_path,
     resolve_ipc_path, resolve_proxy_with, temp_env_path, ActivationMessage, ClipboardCapability,
     ClipboardWatch, ClipboardWatcher, CredentialStore, DepCheckItem, DepCheckRequest, DepChecker,
-    DepsReport, DotEnvCredentialStore, HardwareProbe, HardwareProbeReport, MediaPause, MpvCommand,
-    MpvEventRead, MpvEventStream, MpvIpc, MpvJsonLineConn, PlatformError, PlatformResult,
-    ProcessGuard, ProcessInfo, ProtocolRegistrar, ProtocolRegistrationStatus, ProxySource,
-    Sessdata, SingleInstance, SingleInstanceOutcome, StartupAction, SystemProxy, WorkerHandle,
-    ACTIVATION_MAX_BYTES, MPV_IPC_MAX_LINE_BYTES,
+    DepsReport, DotEnvCredentialStore, HardwareProbe, HardwareProbeReport, MediaPause,
+    MediaPauseReport, MpvCommand, MpvEventRead, MpvEventStream, MpvIpc, MpvJsonLineConn,
+    PlatformError, PlatformResult, ProcessGuard, ProcessInfo, ProtocolRegistrar,
+    ProtocolRegistrationStatus, ProxySource, Sessdata, SingleInstance, SingleInstanceOutcome,
+    StartupAction, SystemProxy, WorkerHandle, ACTIVATION_MAX_BYTES, MPV_IPC_MAX_LINE_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -113,8 +114,8 @@ impl ProcessGuard for DummyBackend {
 }
 
 impl MediaPause for DummyBackend {
-    fn pause_browser_media(&self) -> bool {
-        false
+    fn pause_browser_media(&self) -> MediaPauseReport {
+        MediaPauseReport::NoBrowserSession
     }
 }
 
@@ -207,16 +208,52 @@ fn all_ten_traits_are_object_safe_send_and_sync() {
 
 #[test]
 fn activation_codec_roundtrip_and_strict_validation() {
+    // 1) 无标志：编码不含 page_paused 键，与旧格式逐字一致
     let open = ActivationMessage::OpenUrl {
         url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2".to_string(),
+        page_paused: false,
     };
     let encoded_open = encode_activation_message(&open).expect("encode open_url");
     assert!(encoded_open.ends_with('\n'));
+    assert!(!encoded_open.contains("page_paused"));
     assert_eq!(decode_activation_message(&encoded_open).unwrap(), open);
+
+    // 2) 带标志：编码含 "page_paused":true，往返保留
+    let open_paused = ActivationMessage::OpenUrl {
+        url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2".to_string(),
+        page_paused: true,
+    };
+    let encoded_paused = encode_activation_message(&open_paused).expect("encode open_url paused");
+    assert!(encoded_paused.contains(r#""page_paused":true"#));
+    assert_eq!(
+        decode_activation_message(&encoded_paused).unwrap(),
+        open_paused
+    );
+
+    // 3) 旧格式原文兼容（缺字段 -> false）
+    let legacy_wire =
+        r#"{"v":1,"type":"open_url","url":"https://www.bilibili.com/video/BV1xx411c7mD?p=2"}"#;
+    assert_eq!(decode_activation_message(legacy_wire).unwrap(), open);
+
+    // 4) page_paused 乱写或显式 false -> 链接照收、标志按 false 处理
+    for bad_flag in [r#"false"#, r#""true""#, r#"1"#, r#"null"#] {
+        let raw = format!(
+            r#"{{"v":1,"type":"open_url","url":"https://www.bilibili.com/video/BV1xx411c7mD?p=2","page_paused":{bad_flag}}}"#
+        );
+        assert_eq!(
+            decode_activation_message(&raw).unwrap(),
+            open,
+            "bad page_paused={bad_flag} must fall back to false without rejecting link"
+        );
+    }
 
     let show = ActivationMessage::ShowWindow;
     let encoded_show = encode_activation_message(&show).expect("encode show_window");
     assert_eq!(decode_activation_message(&encoded_show).unwrap(), show);
+    assert_eq!(
+        decode_activation_message(r#"{"v":1,"type":"show_window","page_paused":true}"#).unwrap(),
+        show
+    );
 
     // 解码侧严格拒绝 file://、javascript:、biliyt://、空主机段（含 ?/#）、空白字符、内嵌换行
     for bad_url in [
@@ -313,10 +350,17 @@ fn hot_activation_forwards_via_single_instance_and_never_touches_clipboard() {
     };
 
     let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-    let action = acquire_or_forward_activation(&instance, Some(url)).unwrap();
+    let launch_paused = ProtocolLaunch {
+        url: url.to_string(),
+        page_paused: true,
+    };
+    let action = acquire_or_forward_activation(&instance, Some(&launch_paused)).unwrap();
     assert!(matches!(
         action,
-        StartupAction::Forwarded(ActivationMessage::OpenUrl { url: ref u }) if u == url
+        StartupAction::Forwarded(ActivationMessage::OpenUrl {
+            url: ref u,
+            page_paused: true
+        }) if u == url
     ));
 
     let show_action = acquire_or_forward_activation(&instance, None).unwrap();
@@ -330,15 +374,36 @@ fn hot_activation_forwards_via_single_instance_and_never_touches_clipboard() {
         forwarded.as_slice(),
         &[
             ActivationMessage::OpenUrl {
-                url: url.to_string()
+                url: url.to_string(),
+                page_paused: true,
             },
             ActivationMessage::ShowWindow,
         ]
     );
 
     // 非法 URL 在转发前即被拒绝，且不会发往主实例
-    assert!(acquire_or_forward_activation(&instance, Some("file:///tmp/x")).is_err());
+    let bad_launch = ProtocolLaunch {
+        url: "file:///tmp/x".to_string(),
+        page_paused: true,
+    };
+    assert!(acquire_or_forward_activation(&instance, Some(&bad_launch)).is_err());
     assert_eq!(forwarded.len(), 2);
+
+    // 成为主实例时，initial_url 同样原样保留 page_paused 标志
+    let primary_instance = RecordingSingleInstance {
+        already_running: false,
+        forwarded: Mutex::new(Vec::new()),
+    };
+    match acquire_or_forward_activation(&primary_instance, Some(&launch_paused)).unwrap() {
+        StartupAction::Primary {
+            listener,
+            initial_url,
+        } => {
+            assert_eq!(initial_url, Some(launch_paused));
+            listener.stop();
+        }
+        other => panic!("expected Primary, got {other:?}"),
+    }
 }
 
 // ============================================================================

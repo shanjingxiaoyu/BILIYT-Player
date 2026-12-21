@@ -21,10 +21,8 @@ use biliyt_app::app::{default_native_options, AppConfig, BiliYtApp, QrTransportF
 use biliyt_app::dev_log::DevLogger;
 use biliyt_app::platform_bundle::PlatformBundle;
 use biliyt_app::playback::{build_bili_sessdata_verifier, PlaybackConfig, RealPlaybackEngine};
-use biliyt_app::tray;
-use biliyt_app::tray_hook::TrayHook;
 use biliyt_app::version;
-use biliyt_core::link::parse_protocol_url;
+use biliyt_core::link::parse_protocol_launch;
 use biliyt_net::BiliQrTransport;
 use biliyt_platform::StartupAction;
 
@@ -141,30 +139,29 @@ fn main() -> ExitCode {
         };
     }
 
-    // 解析 biliyt:// 冷启动链接；非法协议参数（如 file://）直接丢弃退出，对齐 legacy。
-    let (saw_proto, launch_url) = parse_protocol_url(&args);
-    if saw_proto && launch_url.is_none() {
+    // 解析 biliyt:// 冷启动链接（含可选 paused=1 标志）；非法协议参数（如 file://）直接丢弃退出，对齐 legacy。
+    let (saw_proto, launch) = parse_protocol_launch(&args);
+    if saw_proto && launch.is_none() {
         logger.log("PROTO", "收到非法 biliyt:// 参数，已丢弃退出");
         return ExitCode::SUCCESS;
     }
 
-    // 单实例抢占 / 热唤起转发（无后端时降级直接开窗）。
-    let (activation_listener, initial_url) =
-        match bundle.acquire_single_instance(launch_url.as_deref()) {
-            Ok(Some(StartupAction::Forwarded(_))) => {
-                logger.log("INST", "已向运行中的主实例转发唤起消息，退出");
-                return ExitCode::SUCCESS;
-            }
-            Ok(Some(StartupAction::Primary {
-                listener,
-                initial_url,
-            })) => (Some(listener), initial_url),
-            Ok(None) => (None, launch_url),
-            Err(err) => {
-                logger.log("INST", &format!("单实例守卫失败，降级启动: {err}"));
-                (None, launch_url)
-            }
-        };
+    // 单实例抢占 / 热唤起转发（无后端或失败时降级直接开窗，两条降级分支都必须保留 launch 及标志）。
+    let (activation_listener, initial_url) = match bundle.acquire_single_instance(launch.as_ref()) {
+        Ok(Some(StartupAction::Forwarded(_))) => {
+            logger.log("INST", "已向运行中的主实例转发唤起消息，退出");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Some(StartupAction::Primary {
+            listener,
+            initial_url,
+        })) => (Some(listener), initial_url),
+        Ok(None) => (None, launch),
+        Err(err) => {
+            logger.log("INST", &format!("单实例守卫失败，降级启动: {err}"));
+            (None, launch)
+        }
+    };
 
     // 生产 QR 传输工厂（惰性创建，只有用户主动点击「重新登录」时才创建客户端）。
     let qr_factory: QrTransportFactory = Arc::new(|| {
@@ -187,18 +184,11 @@ fn main() -> ExitCode {
             let engine = RealPlaybackEngine::new(engine_cfg, move || {
                 wake_ctx.request_repaint();
             });
-            let (tray_tx, tray_hook) = TrayHook::pair();
-            let tray_wake_ctx = cc.egui_ctx.clone();
-            let tray_handle = tray::start(tray_tx, move || {
-                tray_wake_ctx.request_repaint();
-            });
             let config = AppConfig {
                 bundle: app_bundle,
                 engine: Box::new(engine),
                 initial_url,
                 activation_listener,
-                tray_hook: Some(tray_hook),
-                tray_handle: Some(tray_handle),
                 qr_transport_factory: Some(qr_factory),
                 sessdata_verifier: Some(sessdata_verifier),
                 logger,

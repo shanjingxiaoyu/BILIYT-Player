@@ -2,8 +2,8 @@
 mod unix_subproc_tests {
     use biliyt_core::mpv::{MpvLaunch, MpvMode, MPV_OUTPUT_TAIL_MAX};
     use biliyt_net::{
-        discover_ytdlp_executable, discover_ytdlp_in, MpvProcess, MpvSpawnError, YtdlpConfig,
-        YtdlpError, YtdlpRunner,
+        discover_ytdlp_executable, discover_ytdlp_in, CancelToken, MpvProcess, MpvSpawnError,
+        YtdlpConfig, YtdlpError, YtdlpRunner,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -448,14 +448,152 @@ exit 0
             "mpv wait blocked waiting for grandchild: {elapsed_mpv:?}"
         );
     }
+
+    fn pid_is_alive_non_zombie(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 仅探测进程存在性，不发送真实信号。
+        if unsafe { kill(pid, 0) } != 0 {
+            return false;
+        }
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat) = fs::read_to_string(stat_path) {
+            if let Some(pos) = stat.rfind(')') {
+                if let Some(state) = stat[pos + 1..].trim_start().chars().next() {
+                    if state == 'Z' {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn wait_pid_file(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(s) = fs::read_to_string(path) {
+                if let Ok(pid) = s.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pidfile {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_dead(pid: i32, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_is_alive_non_zombie(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "{label} (pid={pid}) is still alive after kill"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn ytdlp_cancel_and_timeout_kill_process_tree_including_grandchild() {
+        let dir = TempDirGuard::new("ytdlp_kill_tree");
+
+        // 1) 取消路径：假脚本派孙进程 sleep 30，写下父/孙 pid，然后自己挂住
+        let child_pid_file = dir.path().join("child.pid");
+        let grand_pid_file = dir.path().join("grand.pid");
+        let script = write_script(
+            dir.path(),
+            "fake-ytdlp-tree-cancel",
+            &format!(
+                r#"#!/bin/sh
+echo $$ > '{child}'
+sleep 30 &
+echo $! > '{grand}'
+sleep 30
+"#,
+                child = child_pid_file.display(),
+                grand = grand_pid_file.display()
+            ),
+        );
+
+        let token = CancelToken::new();
+        let token_for_trigger = token.clone();
+        let mut cfg = YtdlpConfig::new(&script);
+        cfg.timeout = Duration::from_secs(20);
+        cfg.cancel_token = Some(token);
+
+        let handle = std::thread::spawn(move || {
+            YtdlpRunner::with_config(cfg).fetch_json("https://youtu.be/cancel", None, &[])
+        });
+
+        let child_pid = wait_pid_file(&child_pid_file);
+        let grand_pid = wait_pid_file(&grand_pid_file);
+        assert!(pid_is_alive_non_zombie(child_pid));
+        assert!(pid_is_alive_non_zombie(grand_pid));
+
+        let t0 = Instant::now();
+        token_for_trigger.cancel();
+        let err = handle.join().unwrap().unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err, YtdlpError::Cancelled);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancel took too long: {elapsed:?}"
+        );
+        wait_dead(child_pid, "yt-dlp child");
+        wait_dead(grand_pid, "yt-dlp grandchild");
+
+        // 2) 带令牌的超时路径：同样按进程组清退子进程与孙进程
+        let child_pid_file2 = dir.path().join("child_to.pid");
+        let grand_pid_file2 = dir.path().join("grand_to.pid");
+        let script_to = write_script(
+            dir.path(),
+            "fake-ytdlp-tree-timeout",
+            &format!(
+                r#"#!/bin/sh
+echo $$ > '{child}'
+sleep 30 &
+echo $! > '{grand}'
+sleep 30
+"#,
+                child = child_pid_file2.display(),
+                grand = grand_pid_file2.display()
+            ),
+        );
+
+        let mut cfg2 = YtdlpConfig::new(&script_to);
+        cfg2.timeout = Duration::from_millis(200);
+        cfg2.cancel_token = Some(CancelToken::new());
+        let t1 = Instant::now();
+        let err2 = YtdlpRunner::with_config(cfg2)
+            .fetch_json("https://youtu.be/timeout", None, &[])
+            .unwrap_err();
+        assert!(matches!(err2, YtdlpError::Timeout(_)));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "timeout kill tree took too long: {:?}",
+            t1.elapsed()
+        );
+        let child_pid2 = wait_pid_file(&child_pid_file2);
+        let grand_pid2 = wait_pid_file(&grand_pid_file2);
+        wait_dead(child_pid2, "yt-dlp timeout child");
+        wait_dead(grand_pid2, "yt-dlp timeout grandchild");
+    }
 }
 
 #[cfg(windows)]
 mod windows_subproc_tests {
     use biliyt_core::mpv::{MpvLaunch, MpvMode, MPV_OUTPUT_TAIL_MAX};
     use biliyt_net::{
-        discover_ytdlp_executable, discover_ytdlp_in, MpvProcess, MpvSpawnError, YtdlpConfig,
-        YtdlpError, YtdlpRunner,
+        discover_ytdlp_executable, discover_ytdlp_in, CancelToken, MpvProcess, MpvSpawnError,
+        YtdlpConfig, YtdlpError, YtdlpRunner,
     };
     use std::env;
     use std::ffi::c_void;
@@ -1078,6 +1216,95 @@ fn main() {
             exit.tail.iter().any(|l| l == "has_console=0"),
             "mpv child must not have a console window (CREATE_NO_WINDOW), tail={:?}",
             exit.tail
+        );
+    }
+
+    struct PidCleanupGuard {
+        token: CancelToken,
+        pids: [Option<u32>; 2],
+    }
+
+    impl Drop for PidCleanupGuard {
+        fn drop(&mut self) {
+            self.token.cancel();
+            for pid in self.pids.into_iter().flatten() {
+                if is_pid_alive(pid) {
+                    kill_test_pid(pid);
+                }
+            }
+        }
+    }
+
+    fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while is_pid_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn ytdlp_cancel_kills_process_tree_including_grandchild() {
+        let dir = TempDirGuard::new("ytdlp_cancel_tree");
+        let helper = win_helper_exe();
+        let pid_file = dir.path().join("child.pid");
+        let gc_file = dir.path().join("gc.pid");
+        let pid_arg = format!("--pid-file={}", pid_file.display());
+        let gc_arg = format!("--gc-pid-file={}", gc_file.display());
+
+        let token = CancelToken::new();
+        let mut guard = PidCleanupGuard {
+            token: token.clone(),
+            pids: [None, None],
+        };
+
+        let mut cfg = YtdlpConfig::new(helper);
+        cfg.timeout = Duration::from_secs(20);
+        cfg.cancel_token = Some(token.clone());
+
+        let handle = thread::spawn(move || {
+            YtdlpRunner::with_config(cfg).fetch_json(
+                "https://youtu.be/cancel",
+                None,
+                &["--mode=ytdlp-grandchild-timeout", &pid_arg, &gc_arg],
+            )
+        });
+
+        let child_pid =
+            read_pid_file(&pid_file, Duration::from_secs(3)).expect("child pidfile not written");
+        guard.pids[0] = Some(child_pid);
+        let grand_pid = read_pid_file(&gc_file, Duration::from_secs(3))
+            .expect("grandchild pidfile not written");
+        guard.pids[1] = Some(grand_pid);
+
+        assert!(
+            is_pid_alive(child_pid),
+            "child pid={child_pid} should be alive"
+        );
+        assert!(
+            is_pid_alive(grand_pid),
+            "grandchild pid={grand_pid} should be alive"
+        );
+
+        let t0 = Instant::now();
+        token.cancel();
+        let err = handle.join().unwrap().unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err, YtdlpError::Cancelled);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancel took too long: {elapsed:?}"
+        );
+        assert!(
+            wait_pid_dead(child_pid, Duration::from_secs(3)),
+            "yt-dlp child (pid={child_pid}) still alive after cancel"
+        );
+        assert!(
+            wait_pid_dead(grand_pid, Duration::from_secs(3)),
+            "yt-dlp grandchild (pid={grand_pid}) still alive after cancel"
         );
     }
 }

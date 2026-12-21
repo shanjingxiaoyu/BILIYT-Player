@@ -35,9 +35,7 @@ pub use hardware::{
     select_drm_display, DrmDisplay, LinuxHardwareProbe,
 };
 pub use instance::LinuxSingleInstance;
-pub use media_pause::{
-    is_browser_mpris_name, parse_dbus_string_array, parse_playback_status, LinuxMediaPause,
-};
+pub use media_pause::{is_browser_mpris_name, parse_dbus_string_array, LinuxMediaPause};
 pub use mpris::{
     discover_mpris_plugin, discover_mpris_plugin_from, MPRIS_PATH_ENV_VAR, MPRIS_PLUGIN_CANDIDATES,
 };

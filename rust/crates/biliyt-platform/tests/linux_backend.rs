@@ -29,9 +29,9 @@ use biliyt_platform::linux::{
 };
 use biliyt_platform::{
     resolve_proxy_with, ActivationMessage, CredentialStore, DepCheckRequest, DepChecker,
-    HardwareProbe, MediaPause, MpvCommand, MpvEventRead, MpvIpc, ProcessGuard, ProtocolRegistrar,
-    ProtocolRegistrationStatus, ProxySource, Sessdata, SingleInstance, SingleInstanceOutcome,
-    SystemProxy,
+    HardwareProbe, MediaPause, MediaPauseReport, MpvCommand, MpvEventRead, MpvIpc, ProcessGuard,
+    ProtocolRegistrar, ProtocolRegistrationStatus, ProxySource, Sessdata, SingleInstance,
+    SingleInstanceOutcome, SystemProxy,
 };
 use serde_json::json;
 
@@ -225,6 +225,7 @@ fn single_instance_lock_forwarding_bad_message_stale_socket_and_shutdown() {
     // 随后转发合法 http URL，监听线程必须依然存活并正常接收
     let expected = ActivationMessage::OpenUrl {
         url: "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+        page_paused: false,
     };
     inst2
         .forward_activation(&expected)
@@ -296,6 +297,7 @@ fn single_instance_slow_drip_times_out_and_normal_activation_succeeds() {
     thread::sleep(Duration::from_millis(20));
     let expected = ActivationMessage::OpenUrl {
         url: "https://www.bilibili.com/video/BV1drip411test".to_string(),
+        page_paused: false,
     };
     let send_start = Instant::now();
     inst.forward_activation(&expected)
@@ -971,7 +973,7 @@ DP-1 connected primary 2560x1440+1920+0 (normal left inverted right x axis y axi
 // ============================================================================
 
 #[test]
-fn mpris_pauses_only_playing_browsers_and_handles_missing_bus() {
+fn mpris_pauses_browsers_unconditionally_and_reports_failures() {
     assert!(is_browser_mpris_name(
         "org.mpris.MediaPlayer2.firefox.instance_1_42"
     ));
@@ -1000,6 +1002,10 @@ fn mpris_pauses_only_playing_browsers_and_handles_missing_bus() {
     let runner = Arc::new(ScriptedRunner::new(move |prog, args, _env, _timeout| {
         assert_eq!(prog, "dbus-send");
         assert!(args.iter().any(|a| a.starts_with("--reply-timeout=")));
+        assert!(
+            !args.contains(&"org.freedesktop.DBus.Properties.Get"),
+            "must not query PlaybackStatus before unconditional Pause: {args:?}"
+        );
         if args.contains(&"org.freedesktop.DBus.ListNames") {
             return Ok(CmdOutput::ok(
                 r#"method return time=1 sender=org.freedesktop.DBus
@@ -1016,18 +1022,6 @@ fn mpris_pauses_only_playing_browsers_and_handles_missing_bus() {
             .iter()
             .find_map(|a| a.strip_prefix("--dest="))
             .unwrap_or("");
-        if args.contains(&"org.freedesktop.DBus.Properties.Get") {
-            let status = match dest {
-                "org.mpris.MediaPlayer2.firefox.instance1" => "Playing",
-                "org.mpris.MediaPlayer2.chromium.instance2" => "Paused",
-                "org.mpris.MediaPlayer2.mpv" => "Playing",
-                "org.mpris.MediaPlayer2.spotify" => "Playing",
-                _ => "Stopped",
-            };
-            return Ok(CmdOutput::ok(format!(
-                "   variant       string \"{status}\"\n"
-            )));
-        }
         if args.contains(&"org.mpris.MediaPlayer2.Player.Pause") {
             paused_ref.lock().unwrap().push(dest.to_string());
             return Ok(CmdOutput::ok("method return\n"));
@@ -1040,18 +1034,117 @@ fn mpris_pauses_only_playing_browsers_and_handles_missing_bus() {
     }));
 
     let pause = LinuxMediaPause::with_deps(Arc::clone(&runner) as Arc<dyn CommandRunner>, || true);
-    assert!(pause.pause_browser_media());
+    assert!(pause.is_idempotent());
+    let report = pause.pause_browser_media();
+    assert_eq!(
+        report,
+        MediaPauseReport::Paused {
+            targets: vec![
+                "firefox.instance1".to_string(),
+                "chromium.instance2".to_string(),
+            ],
+            failures: Vec::new(),
+        }
+    );
+    let log = report.format_log(false);
+    assert!(log.contains("firefox.instance1") && log.contains("chromium.instance2"));
+    assert!(log.contains("已发送 Pause"));
+    let retry_log = report.format_log(true);
+    assert!(retry_log.contains("补发暂停浏览器媒体"));
     assert_eq!(
         *paused_targets.lock().unwrap(),
-        vec!["org.mpris.MediaPlayer2.firefox.instance1".to_string()]
+        vec![
+            "org.mpris.MediaPlayer2.firefox.instance1".to_string(),
+            "org.mpris.MediaPlayer2.chromium.instance2".to_string(),
+        ]
     );
 
-    // 无总线时静默返回 false 且不调用 dbus-send
+    // 无总线时返回 Unavailable 且不调用 dbus-send
     let calls_before = runner.calls().len();
     let no_bus =
         LinuxMediaPause::with_deps(Arc::clone(&runner) as Arc<dyn CommandRunner>, || false);
-    assert!(!no_bus.pause_browser_media());
+    let no_bus_rep = no_bus.pause_browser_media();
+    assert!(matches!(no_bus_rep, MediaPauseReport::Unavailable { .. }));
+    assert!(no_bus_rep.format_log(false).contains("不可用"));
     assert_eq!(runner.calls().len(), calls_before);
+
+    // 只有非浏览器播放器（mpv/spotify）：返回 NoBrowserSession，不发 Pause
+    let no_browser_runner = Arc::new(ScriptedRunner::new(|_prog, args, _env, _timeout| {
+        assert!(!args.contains(&"org.mpris.MediaPlayer2.Player.Pause"));
+        Ok(CmdOutput::ok(
+            r#"   array [
+      string "org.mpris.MediaPlayer2.mpv"
+      string "org.mpris.MediaPlayer2.spotify"
+   ]
+"#,
+        ))
+    }));
+    let no_browser =
+        LinuxMediaPause::with_deps(no_browser_runner as Arc<dyn CommandRunner>, || true);
+    let nb_rep = no_browser.pause_browser_media();
+    assert_eq!(nb_rep, MediaPauseReport::NoBrowserSession);
+    assert!(nb_rep.format_log(false).contains("未发现浏览器媒体会话"));
+
+    // ListNames 非零退出：返回 Unavailable 且带 stderr 摘要
+    let list_fail_runner = Arc::new(ScriptedRunner::new(|_prog, _args, _env, _timeout| {
+        Ok(CmdOutput {
+            status: Some(1),
+            stdout: Vec::new(),
+            stderr: b"Error org.freedesktop.DBus.Error.NoReply: timed out\n".to_vec(),
+        })
+    }));
+    let list_fail = LinuxMediaPause::with_deps(list_fail_runner as Arc<dyn CommandRunner>, || true);
+    let lf_rep = list_fail.pause_browser_media();
+    match &lf_rep {
+        MediaPauseReport::Unavailable { reason } => {
+            assert!(reason.contains("ListNames"));
+            assert!(reason.contains("exit=1"));
+            assert!(reason.contains("NoReply"));
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert!(lf_rep.format_log(false).contains("ListNames"));
+
+    // 单个 Pause 失败、另一个成功：两者都记录在报告和日志里
+    let partial_runner = Arc::new(ScriptedRunner::new(|_prog, args, _env, _timeout| {
+        if args.contains(&"org.freedesktop.DBus.ListNames") {
+            return Ok(CmdOutput::ok(
+                r#"   array [
+      string "org.mpris.MediaPlayer2.firefox.instance1"
+      string "org.mpris.MediaPlayer2.chrome.instance9"
+   ]
+"#,
+            ));
+        }
+        let dest = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--dest="))
+            .unwrap_or("");
+        if dest.contains("firefox") {
+            Ok(CmdOutput {
+                status: Some(1),
+                stdout: Vec::new(),
+                stderr: b"service disconnected".to_vec(),
+            })
+        } else {
+            Ok(CmdOutput::ok("method return\n"))
+        }
+    }));
+    let partial = LinuxMediaPause::with_deps(partial_runner as Arc<dyn CommandRunner>, || true);
+    let p_rep = partial.pause_browser_media();
+    match &p_rep {
+        MediaPauseReport::Paused { targets, failures } => {
+            assert_eq!(targets, &vec!["chrome.instance9".to_string()]);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].0, "firefox.instance1");
+            assert!(failures[0].1.contains("service disconnected"));
+        }
+        other => panic!("expected Paused, got {other:?}"),
+    }
+    let p_log = p_rep.format_log(false);
+    assert!(p_log.contains("chrome.instance9"));
+    assert!(p_log.contains("firefox.instance1"));
+    assert!(p_log.contains("service disconnected"));
 }
 
 // ============================================================================

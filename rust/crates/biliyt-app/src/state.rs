@@ -221,7 +221,7 @@ impl AppState {
         self.deduper.enqueue(text)
     }
 
-    /// 用户手动点击「从剪贴板播放」：绕过去重立即返回匹配结果，
+    /// 用户手动触发剪贴板播放（「刷新监听」或窗口内粘贴）：绕过去重立即返回匹配结果，
     /// 同时将链接键记入 `deduper`，防止后台监听随即重复起播一次。
     pub fn enqueue_manual_clipboard(&mut self, text: &str) -> Option<MatchedLink> {
         let matched = match_link(text)?;

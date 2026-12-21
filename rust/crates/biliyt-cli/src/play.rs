@@ -95,7 +95,9 @@ impl PlaybackSink for CliPlaybackSink {
             | PlaybackEvent::History(_)
             | PlaybackEvent::EvictWarning(_)
             | PlaybackEvent::MissingEvictBackend
-            | PlaybackEvent::PipeReadyWarning(_) => {}
+            | PlaybackEvent::PipeReadyWarning(_)
+            | PlaybackEvent::Cancelled
+            | PlaybackEvent::MediaPauseLog(_) => {}
             PlaybackEvent::BiliMissingVideoUrl => {
                 eprintln!("[!] 选流结果缺少可用视频地址");
             }

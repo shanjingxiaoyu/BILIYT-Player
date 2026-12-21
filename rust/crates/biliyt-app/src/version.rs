@@ -1,6 +1,6 @@
 //! 版本号、应用名与窗口标题的唯一来源（对照 `legacy/version.py` 与红线 16）。
 //!
-//! 窗口标题、GUI 标题标签、单实例标识与托盘提示一律引用本模块常量，
+//! 窗口标题、GUI 标题标签与单实例标识一律引用本模块常量，
 //! 禁止在其他源码里硬编码标题字符串。
 
 /// 从 `Cargo.toml` 继承的唯一版本号。
@@ -22,9 +22,6 @@ pub const QR_WINDOW_TITLE: &str = "B 站扫码登录";
 /// 单实例标识（与窗口标题保持同一常量，红线 16）。
 pub const SINGLE_INSTANCE_ID: &str = WINDOW_TITLE;
 
-/// 托盘悬停提示（与窗口标题保持同一常量）。
-pub const TRAY_TOOLTIP: &str = WINDOW_TITLE;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,6 +40,5 @@ mod tests {
     #[test]
     fn identifiers_share_window_title() {
         assert_eq!(SINGLE_INSTANCE_ID, WINDOW_TITLE);
-        assert_eq!(TRAY_TOOLTIP, WINDOW_TITLE);
     }
 }

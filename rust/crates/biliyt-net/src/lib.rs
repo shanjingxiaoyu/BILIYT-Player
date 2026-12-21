@@ -19,5 +19,5 @@ pub use mpv_proc::{MpvExit, MpvProcess, MpvSpawnError};
 pub use qr::{BiliQrConfig, BiliQrTransport};
 pub use yt_probe::{YtProbeClient, YtProbeConfig, YtProbeError};
 pub use ytdlp::{
-    discover_ytdlp_executable, discover_ytdlp_in, YtdlpConfig, YtdlpError, YtdlpRunner,
+    discover_ytdlp_executable, discover_ytdlp_in, CancelToken, YtdlpConfig, YtdlpError, YtdlpRunner,
 };

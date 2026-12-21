@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use biliyt_core::episode::{mpv_event_action_json, Episode, EpisodeState, SwitchError};
+use biliyt_core::link::ProtocolLaunch;
 use biliyt_core::mpv::ipc_loadfile_cmds;
 use serde_json::Value;
 
@@ -449,10 +450,10 @@ pub fn format_pipe_ready_warning(result: &PipeReadyResult) -> Option<String> {
 /// 进程启动时单实例抢占/转发的协调结果。
 #[derive(Debug)]
 pub enum StartupAction {
-    /// 当前进程成为主实例，持有监听端与可选冷启动链接。
+    /// 当前进程成为主实例，持有监听端与可选冷启动唤起参数。
     Primary {
         listener: SingleInstanceListener,
-        initial_url: Option<String>,
+        initial_url: Option<ProtocolLaunch>,
     },
     /// 已有主实例在运行，热唤起消息已通过本机 IPC 转发完毕，当前进程可直接退出。
     Forwarded(ActivationMessage),
@@ -460,26 +461,32 @@ pub enum StartupAction {
 
 /// 执行单实例抢占或热唤起转发（仅依赖 [`SingleInstance`]，绝不触碰剪贴板）。
 ///
-/// - 若 `launch_url` 为 `Some`，会先校验仅放行 `http(s)://`；
+/// - 若 `launch` 为 `Some`，会先校验 URL 仅放行 `http(s)://`，并原样保留 `page_paused` 标志；
 /// - 成为主实例时返回监听端与校验后的 `initial_url`；
 /// - 已有实例在跑时构造 `OpenUrl` 或 `ShowWindow` 经 `SingleInstance::forward_activation` 转发。
 pub fn acquire_or_forward_activation(
     instance: &dyn SingleInstance,
-    launch_url: Option<&str>,
+    launch: Option<&ProtocolLaunch>,
 ) -> PlatformResult<StartupAction> {
-    let validated_url = match launch_url {
-        Some(raw) => Some(validate_http_url(raw)?),
+    let validated = match launch {
+        Some(raw) => Some(ProtocolLaunch {
+            url: validate_http_url(&raw.url)?,
+            page_paused: raw.page_paused,
+        }),
         None => None,
     };
 
     match instance.acquire()? {
         SingleInstanceOutcome::Primary(listener) => Ok(StartupAction::Primary {
             listener,
-            initial_url: validated_url,
+            initial_url: validated,
         }),
         SingleInstanceOutcome::AlreadyRunning => {
-            let msg = match validated_url {
-                Some(url) => ActivationMessage::OpenUrl { url },
+            let msg = match validated {
+                Some(launch) => ActivationMessage::OpenUrl {
+                    url: launch.url,
+                    page_paused: launch.page_paused,
+                },
                 None => ActivationMessage::ShowWindow,
             };
             instance.forward_activation(&msg)?;

@@ -30,8 +30,8 @@ use biliyt_core::mpv::{redact_proxy_url, MpvLaunch, MpvMode};
 use biliyt_core::throttle::{plan_probe_range_from_fmt, ProxyKey, ThrottleCache};
 use biliyt_core::yt::{build_ytdl_format, pick_yt_streams, YtPickResult};
 use biliyt_net::{
-    BiliClient, BiliClientConfig, BiliNetError, MpvProcess, YtProbeClient, YtProbeConfig,
-    YtdlpError, YtdlpRunner,
+    BiliClient, BiliClientConfig, BiliNetError, CancelToken, MpvProcess, YtProbeClient,
+    YtProbeConfig, YtdlpConfig, YtdlpError, YtdlpRunner,
 };
 use biliyt_platform::{
     evict_previous_mpv, format_evict_warning, format_pipe_ready_warning, wait_pipe_ready, Clock,
@@ -51,14 +51,41 @@ use crate::proxy::{can_connect_tcp, resolve_playback_proxy};
 
 const ANDROID_CLIENT_ARGS: [&str; 2] = ["--extractor-args", "youtube:player_client=android"];
 
+/// mpv spawn 成功后幂等暂停后端的默认延迟补发间隔。
+pub const DEFAULT_MEDIA_REPAUSE_DELAY: Duration = Duration::from_secs(1);
+/// 补发睡眠切片长度（退出时可尽快响应取消信号）。
+const REPAUSE_SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+/// 共享的「油猴脚本已同步暂停页面」只升不降标志。
+///
+/// 供播放队列请求合并使用：剪贴板兜底请求（false）先入队时，后到的协议请求（true）
+/// 在被合并的同时调用 [`PagePausedFlag::mark_paused`] 把同一条在途请求的标志升为真。
+#[derive(Debug, Clone, Default)]
+pub struct PagePausedFlag(Arc<AtomicBool>);
+
+impl PagePausedFlag {
+    pub fn new(initial: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(initial)))
+    }
+
+    /// 置为真（只升不降）。
+    pub fn mark_paused(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Linux 上把系统装的 `mpv-mpris` 插件显式挂到这次 mpv 启动上，好让媒体键、
 /// GNOME/KDE 的媒体控件和 `playerctl` 能控它。
 ///
 /// 非 Linux 是空操作，Windows 的命令行一个字不变。没装插件也什么都不做，
 /// 不记日志——它是可选增强，每次起播刷一句「没装」纯属噪音，安装提示放在
-/// `install.sh` 和 README 里。暂停浏览器的那条线不用担心会暂停到自己：
-/// `is_browser_mpris_name` 只认浏览器名字，`org.mpris.MediaPlayer2.mpv`
-/// 明确被排除（`linux_backend.rs` 有单测钉着），而且暂停发生在 spawn 之前。
+/// `install.sh` 和 README 里。暂停浏览器的那条线（包括 mpv spawn 后的延迟补发）
+/// 不用担心会暂停到自己：`is_browser_mpris_name` 只认浏览器名字，
+/// `org.mpris.MediaPlayer2.mpv` 明确被排除（`linux_backend.rs` 有单测钉着）。
 #[cfg(target_os = "linux")]
 fn attach_mpris_plugin(launch: &mut MpvLaunch) {
     if let Some(path) = biliyt_platform::linux::discover_mpris_plugin() {
@@ -194,12 +221,15 @@ pub enum PlaybackEvent {
         summary: String,
     },
     MpvWaitFailed(String),
+    Cancelled,
+    MediaPauseLog(String),
 }
 
-/// 后台线程（mpv 监控线程 / IPC 切集监听线程）回投的异步事件。
+/// 后台线程（mpv 监控线程 / IPC 切集监听线程 / 媒体暂停补发线程）回投的异步事件。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AsyncPlaybackEvent {
     IpcLog(String),
+    MediaPauseLog(String),
     MpvEarlyExit {
         code_str: String,
         elapsed_secs: f64,
@@ -266,6 +296,10 @@ pub struct SessionConfig {
     pub initial_sessdata: Sessdata,
     pub get_env: EnvLookup,
     pub probe_override: Option<HardwareProbeReport>,
+    /// 协作式取消令牌（GUI 退出时中止 yt-dlp 进程树、跳过回退起播与补发暂停；CLI 不传）。
+    pub cancel_token: Option<CancelToken>,
+    /// 幂等暂停后端在 mpv spawn 后延迟补发的等待时长（默认 1 秒，测试可调小）。
+    pub media_repause_delay: Duration,
 }
 
 impl Default for SessionConfig {
@@ -299,6 +333,8 @@ impl Default for SessionConfig {
             initial_sessdata: Sessdata::empty(),
             get_env: Arc::new(|k| std::env::var(k).ok()),
             probe_override: None,
+            cancel_token: None,
+            media_repause_delay: DEFAULT_MEDIA_REPAUSE_DELAY,
         }
     }
 }
@@ -358,6 +394,8 @@ pub struct PlaybackSession {
     missing_ipc_episode_logged: bool,
     episode_controller: Option<Arc<EpisodeController<EpisodeCtx>>>,
     ipc_monitor_handle: Option<WorkerHandle>,
+    session_dropped: Arc<AtomicBool>,
+    repause_handles: Vec<thread::JoinHandle<()>>,
 }
 
 impl PlaybackSession {
@@ -375,7 +413,16 @@ impl PlaybackSession {
             missing_ipc_episode_logged: false,
             episode_controller: None,
             ipc_monitor_handle: None,
+            session_dropped: Arc::new(AtomicBool::new(false)),
+            repause_handles: Vec::new(),
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.config
+            .cancel_token
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
     }
 
     /// 读取当前剧集协调器快照（未启用剧集或无 `mpv_ipc` 后端时返回 `None`）。
@@ -552,8 +599,18 @@ impl PlaybackSession {
         )
     }
 
-    /// 执行一条已识别链接的完整播放编排，返回退出码语义（`0` 成功，非零失败/mpv 透传码）。
+    /// 执行一条已识别链接的完整播放编排（无页面已暂停标志），返回退出码语义（`0` 成功，非零失败/mpv 透传码）。
     pub fn play(&mut self, link: &MatchedLink, sink: &mut dyn PlaybackSink) -> i32 {
+        self.play_with_page_paused(link, &PagePausedFlag::new(false), sink)
+    }
+
+    /// 执行一条已识别链接的完整播放编排，携带只升不降的 `page_paused` 标志（绝不写入会话字段）。
+    pub fn play_with_page_paused(
+        &mut self,
+        link: &MatchedLink,
+        page_paused: &PagePausedFlag,
+        sink: &mut dyn PlaybackSink,
+    ) -> i32 {
         self.ensure_episode_controller(sink);
 
         let Some(mpv_exe) = discover_mpv_executable(self.config.mpv_path.as_deref()) else {
@@ -567,12 +624,13 @@ impl PlaybackSession {
         let ipc = self.resolve_ipc();
 
         match link.kind {
-            LinkKind::Youtube => self.play_youtube_prepared(
+            LinkKind::Youtube => self.play_youtube_prepared_with_page_paused(
                 &mpv_exe,
                 &prepared_cfg.dir,
                 ipc,
                 prepared_cfg.lua_script,
                 &link.id,
+                page_paused,
                 sink,
             ),
             LinkKind::Bili | LinkKind::Episode | LinkKind::Season | LinkKind::Media => self
@@ -582,6 +640,7 @@ impl PlaybackSession {
                     ipc,
                     prepared_cfg.lua_script,
                     link,
+                    page_paused,
                     sink,
                 ),
         }
@@ -643,6 +702,7 @@ impl PlaybackSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn play_bili_prepared(
         &mut self,
         mpv_exe: &Path,
@@ -650,6 +710,7 @@ impl PlaybackSession {
         ipc: String,
         lua_script: Option<String>,
         link: &MatchedLink,
+        page_paused: &PagePausedFlag,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
         // 播任何新 B 站视频前先清旧剧集上下文（红线 20）
@@ -844,6 +905,11 @@ impl PlaybackSession {
             return 1;
         };
 
+        if self.is_cancelled() {
+            sink.on_event(PlaybackEvent::Cancelled);
+            return 1;
+        }
+
         sink.on_event(PlaybackEvent::BiliStreamsPicked {
             vdesc: picked.vdesc.clone(),
             adesc: picked.adesc.clone(),
@@ -876,7 +942,7 @@ impl PlaybackSession {
                 audio_url: picked.audio_url,
             },
         };
-        self.launch_mpv_with_episodes(mpv_exe, launch, pending_episodes, sink)
+        self.launch_mpv_with_episodes(mpv_exe, launch, pending_episodes, page_paused, sink)
     }
 
     /// 使用已准备好的 `mpv_exe` / `config_dir` / `ipc` / `lua_script` 执行 YouTube 播放编排
@@ -888,6 +954,28 @@ impl PlaybackSession {
         ipc: String,
         lua_script: Option<String>,
         yt_id: &str,
+        sink: &mut dyn PlaybackSink,
+    ) -> i32 {
+        self.play_youtube_prepared_with_page_paused(
+            mpv_exe,
+            config_dir,
+            ipc,
+            lua_script,
+            yt_id,
+            &PagePausedFlag::new(false),
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_youtube_prepared_with_page_paused(
+        &mut self,
+        mpv_exe: &Path,
+        config_dir: &Path,
+        ipc: String,
+        lua_script: Option<String>,
+        yt_id: &str,
+        page_paused: &PagePausedFlag,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
         // 红线 20：播 YouTube 前必须清空上一部 B 站视频的剧集上下文
@@ -939,7 +1027,9 @@ impl PlaybackSession {
             has_any_proxy: mpv_proxy.is_some() || ytdlp_proxy.is_some(),
         });
 
-        let runner = YtdlpRunner::new(&ytdlp_exe);
+        let mut ytdlp_cfg = YtdlpConfig::new(&ytdlp_exe);
+        ytdlp_cfg.cancel_token = self.config.cancel_token.clone();
+        let runner = YtdlpRunner::with_config(ytdlp_cfg);
         let proxy_key = ProxyKey::new(ytdlp_proxy.as_deref(), mpv_proxy.as_deref());
         let fallback_launch = |title: String, force_android: bool| MpvLaunch {
             player: mpv_exe.to_string_lossy().into_owned(),
@@ -973,11 +1063,16 @@ impl PlaybackSession {
 
         let info = match runner.fetch_json(&page_url, ytdlp_proxy.as_deref(), first_extra) {
             Ok(v) => v,
+            Err(YtdlpError::Cancelled) => {
+                sink.on_event(PlaybackEvent::Cancelled);
+                return 1;
+            }
             Err(YtdlpError::BotCheck { message }) => {
                 sink.on_event(PlaybackEvent::YtBotCheckFallback { message });
                 return self.launch_mpv(
                     mpv_exe,
                     fallback_launch(page_url.clone(), force_android_init),
+                    page_paused,
                     sink,
                 );
             }
@@ -988,6 +1083,7 @@ impl PlaybackSession {
                 return self.launch_mpv(
                     mpv_exe,
                     fallback_launch(page_url.clone(), force_android_init),
+                    page_paused,
                     sink,
                 );
             }
@@ -1001,7 +1097,12 @@ impl PlaybackSession {
                 } else {
                     title
                 };
-                return self.launch_mpv(mpv_exe, fallback_launch(t, force_android_init), sink);
+                return self.launch_mpv(
+                    mpv_exe,
+                    fallback_launch(t, force_android_init),
+                    page_paused,
+                    sink,
+                );
             }
             YtPickResult::Direct(p) => *p,
         };
@@ -1042,10 +1143,15 @@ impl PlaybackSession {
                                     return self.launch_mpv(
                                         mpv_exe,
                                         fallback_launch(t, true),
+                                        page_paused,
                                         sink,
                                     );
                                 }
                             },
+                            Err(YtdlpError::Cancelled) => {
+                                sink.on_event(PlaybackEvent::Cancelled);
+                                return 1;
+                            }
                             Err(err) => {
                                 sink.on_event(PlaybackEvent::YtAndroidFetchFailedFallback {
                                     error: err.to_string(),
@@ -1053,6 +1159,7 @@ impl PlaybackSession {
                                 return self.launch_mpv(
                                     mpv_exe,
                                     fallback_launch(picked.title.clone(), true),
+                                    page_paused,
                                     sink,
                                 );
                             }
@@ -1062,6 +1169,11 @@ impl PlaybackSession {
                     }
                 }
             }
+        }
+
+        if self.is_cancelled() {
+            sink.on_event(PlaybackEvent::Cancelled);
+            return 1;
         }
 
         let title = if picked.title.is_empty() {
@@ -1098,7 +1210,7 @@ impl PlaybackSession {
                 sub_urls: picked.sub_urls,
             },
         };
-        self.launch_mpv(mpv_exe, launch, sink)
+        self.launch_mpv(mpv_exe, launch, page_paused, sink)
     }
 
     fn apply_pending_episodes(&self, pending: Option<PendingEpisodes>) -> Option<(usize, usize)> {
@@ -1114,9 +1226,10 @@ impl PlaybackSession {
         &mut self,
         mpv_exe: &Path,
         launch: MpvLaunch,
+        page_paused: &PagePausedFlag,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
-        self.launch_mpv_with_episodes(mpv_exe, launch, None, sink)
+        self.launch_mpv_with_episodes(mpv_exe, launch, None, page_paused, sink)
     }
 
     fn launch_mpv_with_episodes(
@@ -1124,13 +1237,18 @@ impl PlaybackSession {
         mpv_exe: &Path,
         mut launch: MpvLaunch,
         pending_episodes: Option<PendingEpisodes>,
+        page_paused: &PagePausedFlag,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
+        if self.is_cancelled() {
+            sink.on_event(PlaybackEvent::Cancelled);
+            return 1;
+        }
         attach_mpris_plugin(&mut launch);
         match self.config.launch_mode {
             LaunchMode::Blocking => self.launch_mpv_blocking(launch, pending_episodes, sink),
             LaunchMode::NonBlocking => {
-                self.launch_mpv_non_blocking(mpv_exe, launch, pending_episodes, sink);
+                self.launch_mpv_non_blocking(mpv_exe, launch, pending_episodes, page_paused, sink);
                 0
             }
         }
@@ -1191,6 +1309,7 @@ impl PlaybackSession {
         mpv_exe: &Path,
         mut launch: MpvLaunch,
         pending_episodes: Option<PendingEpisodes>,
+        page_paused: &PagePausedFlag,
         sink: &mut dyn PlaybackSink,
     ) {
         // 日志开关接线：Release 为 None，仅开发态或显式开启时填 Some（红线 22）
@@ -1236,9 +1355,19 @@ impl PlaybackSession {
             }
         }
 
-        // 2. 尝试暂停浏览器媒体（失败静默）
+        // 2. 尝试暂停浏览器媒体并记录结果（不再静默）
+        //    脚本已同步暂停页面且后端非幂等（如 Windows 切换键）时跳过，避免把已暂停视频重新播起来；
+        //    幂等后端（如 Linux MPRIS）照常首发并延迟补发。
         if let Some(pause) = self.config.media_pause.as_ref() {
-            let _ = pause.pause_browser_media();
+            if page_paused.is_paused() && !pause.is_idempotent() {
+                sink.on_event(PlaybackEvent::MediaPauseLog(
+                    "[*] 暂停浏览器媒体：脚本已暂停页面，跳过系统媒体键（切换键可能把视频重新播起来）。"
+                        .to_string(),
+                ));
+            } else {
+                let report = pause.pause_browser_media();
+                sink.on_event(PlaybackEvent::MediaPauseLog(report.format_log(false)));
+            }
         }
 
         // 3. 在旧 mpv 清退完成之后、新 mpv spawn 之前生效剧集列表；
@@ -1276,7 +1405,38 @@ impl PlaybackSession {
             }
         }
 
-        // 5. 把 MpvProcess 移交监控线程 wait()，30 秒内非零异常退出回投异步事件（红线 22）
+        // 5. 若暂停后端声明幂等，延迟补发一次 Pause（防页面脚本恢复或控制器晚到）
+        self.repause_handles.retain(|h| !h.is_finished());
+        if !self.is_cancelled() {
+            if let Some(pause) = self
+                .config
+                .media_pause
+                .as_ref()
+                .filter(|p| p.is_idempotent())
+                .cloned()
+            {
+                let cancel = self.config.cancel_token.clone();
+                let session_dropped = Arc::clone(&self.session_dropped);
+                let delay = self.config.media_repause_delay;
+                let async_tx = sink.async_emitter();
+                if let Ok(handle) = thread::Builder::new()
+                    .name("biliyt-media-repause".to_string())
+                    .spawn(move || {
+                        if sleep_interruptible(delay, cancel.as_ref(), &session_dropped) {
+                            return;
+                        }
+                        let report = pause.pause_browser_media();
+                        if let Some(emit) = async_tx.as_ref() {
+                            emit(AsyncPlaybackEvent::MediaPauseLog(report.format_log(true)));
+                        }
+                    })
+                {
+                    self.repause_handles.push(handle);
+                }
+            }
+        }
+
+        // 6. 把 MpvProcess 移交监控线程 wait()，30 秒内非零异常退出回投异步事件（红线 22）
         let async_tx = sink.async_emitter();
         let _ = thread::Builder::new()
             .name("biliyt-mpv-monitor".to_string())
@@ -1307,11 +1467,34 @@ impl PlaybackSession {
 
 impl Drop for PlaybackSession {
     fn drop(&mut self) {
-        // 仅停止自身 IPC 监听线程，绝不杀正在播放的 mpv（红线 13）
+        // 通知延迟补发线程立刻收工并 join；仅停止自身线程，绝不杀正在播放的 mpv（红线 13）
+        self.session_dropped.store(true, Ordering::Release);
         if let Some(handle) = self.ipc_monitor_handle.take() {
             handle.stop();
         }
+        for handle in self.repause_handles.drain(..) {
+            let _ = handle.join();
+        }
     }
+}
+
+/// 分片睡眠，可在取消令牌置位或会话销毁时快速退出（返回 `true` 表示被中断）。
+fn sleep_interruptible(
+    total: Duration,
+    cancel: Option<&CancelToken>,
+    session_dropped: &AtomicBool,
+) -> bool {
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if cancel.is_some_and(CancelToken::is_cancelled) || session_dropped.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let step = remaining.min(REPAUSE_SLEEP_SLICE);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    cancel.is_some_and(CancelToken::is_cancelled) || session_dropped.load(Ordering::Acquire)
 }
 
 fn emit_switch_outcome(outcome: SwitchOutcome, emit: &dyn Fn(AsyncPlaybackEvent)) {

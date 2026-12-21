@@ -10,16 +10,38 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 协作式取消令牌（用于退出时立即中止 `yt-dlp` 进程树、跳过回退起播与终止延迟补发）。
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 const DEFAULT_YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SOCKET_TIMEOUT_SECS: u64 = 8;
@@ -32,6 +54,12 @@ pub struct YtdlpConfig {
     pub executable: PathBuf,
     pub timeout: Duration,
     pub socket_timeout_secs: u64,
+    /// 可选取消令牌。
+    ///
+    /// Unix 下仅在设置了令牌时才对 `yt-dlp` 调用 `process_group(0)` 并按进程组强杀；
+    /// 不设令牌（CLI）不改进程组，避免用户按 Ctrl+C 时 `yt-dlp` 收不到 SIGINT 变孤儿，
+    /// CLI 超时路径仍退回 `child.kill()`。
+    pub cancel_token: Option<CancelToken>,
 }
 
 impl YtdlpConfig {
@@ -40,6 +68,7 @@ impl YtdlpConfig {
             executable: executable.into(),
             timeout: DEFAULT_YTDLP_TIMEOUT,
             socket_timeout_secs: DEFAULT_SOCKET_TIMEOUT_SECS,
+            cancel_token: None,
         }
     }
 }
@@ -49,6 +78,7 @@ pub enum YtdlpError {
     NotFound(PathBuf),
     SpawnFailed(String),
     Timeout(Duration),
+    Cancelled,
     BotCheck { message: String },
     ProcessFailed { code: i32, message: String },
     InvalidJson(String),
@@ -58,6 +88,10 @@ impl YtdlpError {
     pub fn is_bot_check(&self) -> bool {
         matches!(self, YtdlpError::BotCheck { .. })
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, YtdlpError::Cancelled)
+    }
 }
 
 impl fmt::Display for YtdlpError {
@@ -66,6 +100,7 @@ impl fmt::Display for YtdlpError {
             YtdlpError::NotFound(p) => write!(f, "未找到 yt-dlp 可执行文件: {}", p.display()),
             YtdlpError::SpawnFailed(m) => write!(f, "启动 yt-dlp 失败: {m}"),
             YtdlpError::Timeout(d) => write!(f, "yt-dlp 执行超时 ({:.1}s)", d.as_secs_f64()),
+            YtdlpError::Cancelled => write!(f, "yt-dlp 执行已取消"),
             YtdlpError::BotCheck { message } => {
                 write!(f, "YouTube 人机验证触发: {message}")
             }
@@ -183,9 +218,19 @@ impl YtdlpRunner {
         ytdlp_proxy: Option<&str>,
         extra_args: &[&str],
     ) -> Result<Value, YtdlpError> {
+        if self
+            .config
+            .cancel_token
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(YtdlpError::Cancelled);
+        }
         if !self.config.executable.is_file() {
             return Err(YtdlpError::NotFound(self.config.executable.clone()));
         }
+
+        let has_cancel_token = self.config.cancel_token.is_some();
 
         let mut cmd = Command::new(&self.config.executable);
         cmd.arg("--no-warnings")
@@ -203,6 +248,13 @@ impl YtdlpRunner {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        // Unix：仅在带取消令牌时让 yt-dlp 自成进程组，便于取消/超时整组清退；
+        // 不带令牌（CLI）不改进程组，确保 Ctrl+C 的 SIGINT 仍能直接送到 yt-dlp。
+        #[cfg(unix)]
+        if has_cancel_token {
+            cmd.process_group(0);
+        }
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -248,8 +300,19 @@ impl YtdlpRunner {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
+                    if self
+                        .config
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(CancelToken::is_cancelled)
+                    {
+                        kill_process_tree(&mut child, has_cancel_token);
+                        let _ = child.wait();
+                        wait_pipes(Instant::now() + PIPE_JOIN_TIMEOUT);
+                        return Err(YtdlpError::Cancelled);
+                    }
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
+                        kill_process_tree(&mut child, has_cancel_token);
                         let _ = child.wait();
                         wait_pipes(Instant::now() + PIPE_JOIN_TIMEOUT);
                         return Err(YtdlpError::Timeout(self.config.timeout));
@@ -284,6 +347,51 @@ impl YtdlpRunner {
 
         serde_json::from_str(&stdout).map_err(|e| YtdlpError::InvalidJson(e.to_string()))
     }
+}
+
+/// 强杀尚未回收的子进程（调用前必须已确认 `child.try_wait()` 返回 `Ok(None)`，避免 PID 复用）。
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child, in_own_process_group: bool) {
+    if in_own_process_group {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // Linux 与 macOS 上 SIGKILL 均为 9。
+            const SIGKILL: i32 = 9;
+            // SAFETY: 调用方已确认 `child.try_wait()` 为 `Ok(None)`，子进程尚未 wait 回收，
+            // PID/PGID 不会被复用；且 spawn 时已 `process_group(0)`，`-pid` 仅指向 yt-dlp 进程组。
+            let rc = unsafe { kill(-pid, SIGKILL) };
+            if rc == 0 {
+                return;
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Windows 下用 `taskkill /PID <pid> /T /F` 杀整棵子进程树（带 `CREATE_NO_WINDOW`），失败兜底 `child.kill()`。
+#[cfg(windows)]
+fn kill_process_tree(child: &mut Child, _in_own_process_group: bool) {
+    let pid = child.id().to_string();
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid, "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Ok(status) = cmd.status() {
+        if status.success() {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_process_tree(child: &mut Child, _in_own_process_group: bool) {
+    let _ = child.kill();
 }
 
 fn read_pipe_into(mut pipe: impl Read, buf: &Mutex<Vec<u8>>) {

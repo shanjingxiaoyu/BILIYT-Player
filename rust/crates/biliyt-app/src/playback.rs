@@ -17,12 +17,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use biliyt_core::link::MatchedLink;
+use biliyt_net::CancelToken;
 use biliyt_platform::{
     Clock, CoordinatorTimeouts, EpisodeSnapshot, HardwareProbeReport, Sessdata, SystemClock,
 };
 use biliyt_runtime::playback::{
-    system_now_secs, verify_bili_sessdata, AsyncPlaybackEvent, LaunchMode, PlaybackEvent,
-    PlaybackHistoryRecord, PlaybackSession, PlaybackSink, SessionConfig,
+    system_now_secs, verify_bili_sessdata, AsyncPlaybackEvent, LaunchMode, PagePausedFlag,
+    PlaybackEvent, PlaybackHistoryRecord, PlaybackSession, PlaybackSink, SessionConfig,
+    DEFAULT_MEDIA_REPAUSE_DELAY,
 };
 
 pub use biliyt_runtime::env_store::resolve_mpv_source_config_dir;
@@ -80,6 +82,10 @@ pub struct PlaybackConfig {
     pub get_env: EnvLookup,
     /// 可选设备画像覆盖（测试避免受宿主显示器/GPU 影响）。
     pub probe_override: Option<HardwareProbeReport>,
+    /// 协作式取消令牌（GUI 与播放工作线程共享，用于退出时中止 yt-dlp 进程树与延迟补发）。
+    pub cancel_token: Option<CancelToken>,
+    /// 幂等暂停后端在 mpv spawn 后的延迟补发等待时长（默认 1 秒）。
+    pub media_repause_delay: Duration,
 }
 
 impl PlaybackConfig {
@@ -106,12 +112,15 @@ impl PlaybackConfig {
             initial_sessdata: Sessdata::empty(),
             get_env: Arc::new(|k| std::env::var(k).ok()),
             probe_override: None,
+            cancel_token: Some(CancelToken::new()),
+            media_repause_delay: DEFAULT_MEDIA_REPAUSE_DELAY,
         }
     }
 
-    fn into_session_config(self) -> (SessionConfig, DevLogger) {
+    fn into_session_config(self) -> (SessionConfig, DevLogger, Option<CancelToken>) {
         let logger = self.logger;
         let logger_for_mpv = logger.clone();
+        let cancel_token = self.cancel_token;
         let session_cfg = SessionConfig {
             system_proxy: self.bundle.system_proxy,
             hardware: self.bundle.hardware,
@@ -141,8 +150,10 @@ impl PlaybackConfig {
             initial_sessdata: self.initial_sessdata,
             get_env: self.get_env,
             probe_override: self.probe_override,
+            cancel_token: cancel_token.clone(),
+            media_repause_delay: self.media_repause_delay,
         };
-        (session_cfg, logger)
+        (session_cfg, logger, cancel_token)
     }
 }
 
@@ -236,7 +247,7 @@ impl PlaybackSink for AppPlaybackSink<'_> {
                 current_one_based,
             } => {
                 self.emit_log(format!(
-                    "  [*] 剧集列表 {count} 集，当前第 {current_one_based} 集"
+                    "  [*] 剧集列表 {count} 集，当前第 {current_one_based} 集（关掉主窗口后 mpv 会继续播，但切集和自动连播就没人接了）"
                 ));
             }
             PlaybackEvent::EpisodesFetchFailed(err) => {
@@ -366,6 +377,12 @@ impl PlaybackSink for AppPlaybackSink<'_> {
             PlaybackEvent::MpvWaitFailed(err) => {
                 self.emit_log(format!("[!] 等待 mpv 退出失败: {err}"));
             }
+            PlaybackEvent::Cancelled => {
+                self.emit_log("[*] 已取消本次播放请求。");
+            }
+            PlaybackEvent::MediaPauseLog(msg) => {
+                self.emit_log(msg);
+            }
         }
     }
 
@@ -377,6 +394,10 @@ impl PlaybackSink for AppPlaybackSink<'_> {
             match ev {
                 AsyncPlaybackEvent::IpcLog(msg) => {
                     logger.log("IPC", &msg);
+                    let _ = tx.send(EngineEvent::Log(msg));
+                }
+                AsyncPlaybackEvent::MediaPauseLog(msg) => {
+                    logger.log("PAUSE", &msg);
                     let _ = tx.send(EngineEvent::Log(msg));
                 }
                 AsyncPlaybackEvent::MpvEarlyExit {
@@ -417,15 +438,17 @@ pub struct RealPlaybackEngine {
     session: PlaybackSession,
     logger: DevLogger,
     wake: Arc<dyn Fn() + Send + Sync>,
+    cancel_token: Option<CancelToken>,
 }
 
 impl RealPlaybackEngine {
     pub fn new(config: PlaybackConfig, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let (session_cfg, logger) = config.into_session_config();
+        let (session_cfg, logger, cancel_token) = config.into_session_config();
         Self {
             session: PlaybackSession::new(session_cfg),
             logger,
             wake: Arc::new(wake),
+            cancel_token,
         }
     }
 
@@ -471,8 +494,24 @@ impl PlaybackEngine for RealPlaybackEngine {
         let _ = self.session.play(link, &mut sink);
     }
 
+    fn play_with_page_paused(
+        &mut self,
+        link: &MatchedLink,
+        page_paused: &PagePausedFlag,
+        events: &Sender<EngineEvent>,
+    ) {
+        let mut sink = self.make_sink(events);
+        let _ = self
+            .session
+            .play_with_page_paused(link, page_paused, &mut sink);
+    }
+
     fn update_sessdata(&mut self, sessdata: &Sessdata) {
         self.session.update_sessdata(sessdata);
+    }
+
+    fn cancel_token(&self) -> Option<CancelToken> {
+        self.cancel_token.clone()
     }
 }
 

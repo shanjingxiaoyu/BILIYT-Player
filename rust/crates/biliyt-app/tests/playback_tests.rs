@@ -27,11 +27,15 @@ use biliyt_app::playback::{PlaybackConfig, RealPlaybackEngine};
 use biliyt_core::link::{LinkKind, MatchedLink};
 use biliyt_core::yt::DeviceProfile;
 #[cfg(unix)]
+use biliyt_net::CancelToken;
+#[cfg(unix)]
 use biliyt_platform::SystemProxy;
 use biliyt_platform::{
-    Clock, CoordinatorTimeouts, HardwareProbeReport, MediaPause, MpvCommand, MpvEventRead,
-    MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata,
+    Clock, CoordinatorTimeouts, HardwareProbeReport, MediaPause, MediaPauseReport, MpvCommand,
+    MpvEventRead, MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata,
 };
+#[cfg(unix)]
+use biliyt_runtime::playback::PagePausedFlag;
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -834,12 +838,37 @@ impl ProcessGuard for FakeProcessGuard {
     }
 }
 
-struct FakeMediaPause(AtomicBool);
+struct FakeMediaPause {
+    calls: AtomicUsize,
+    idempotent: bool,
+}
+
+impl FakeMediaPause {
+    fn new(idempotent: bool) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            idempotent,
+        }
+    }
+}
 
 impl MediaPause for FakeMediaPause {
-    fn pause_browser_media(&self) -> bool {
-        self.0.store(true, Ordering::Release);
-        true
+    fn pause_browser_media(&self) -> MediaPauseReport {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if self.idempotent {
+            MediaPauseReport::Paused {
+                targets: vec!["firefox.instance1".to_string()],
+                failures: Vec::new(),
+            }
+        } else {
+            MediaPauseReport::SentUnconfirmed {
+                note: "已发送系统媒体暂停键，Windows 不回告结果，无法确认页面是否停了".to_string(),
+            }
+        }
+    }
+
+    fn is_idempotent(&self) -> bool {
+        self.idempotent
     }
 }
 
@@ -1377,7 +1406,7 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
     let guard = Arc::new(FakeProcessGuard {
         list_calls: AtomicUsize::new(0),
     });
-    let media_pause = Arc::new(FakeMediaPause(AtomicBool::new(false)));
+    let media_pause = Arc::new(FakeMediaPause::new(false));
 
     let bundle = PlatformBundle {
         mpv_ipc: Some(ipc.clone()),
@@ -1413,7 +1442,7 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
         .expect("episode controller active");
     assert_eq!(snap_bv.len, 2);
     assert_eq!(snap_bv.index, 1);
-    assert!(media_pause.0.load(Ordering::Acquire));
+    assert!(media_pause.calls.load(Ordering::Acquire) >= 1);
     assert!(ipc.probe_calls.load(Ordering::Relaxed) >= 2);
     let evs = collect_events_until(&rx, event_timeout(Duration::from_secs(2)), |e| {
         e.iter()
@@ -1541,9 +1570,10 @@ fn bili_playurl_failure_keeps_episode_state_empty_and_no_loaded_event() {
         evs.iter()
             .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("剧集列表 2 集")))
     });
-    assert!(ok_evs
-        .iter()
-        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("剧集列表 2 集"))));
+    assert!(ok_evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::Log(s) if s.contains("剧集列表 2 集") && s.contains("切集和自动连播")
+    )));
 
     // 等待第一次假 mpv 确实启动并写入一次 spawn 记录，避免与第二次断言竞争
     let first_spawns = read_argv_when_ready(&spawn_log);
@@ -1592,4 +1622,294 @@ fn bili_playurl_failure_keeps_episode_state_empty_and_no_loaded_event() {
     assert_eq!(snap_after.index, -1);
     assert!(snap_after.current.is_none());
     assert!(snap_after.gen > snap_ok.gen);
+}
+
+#[cfg(unix)]
+#[test]
+fn media_pause_repause_runs_only_for_idempotent_backend() {
+    let tmp = TempDir::new("media_repause");
+    let srv = spawn_bili_mock_server();
+    let spawn_log = tmp.path().join("mpv-spawns.log");
+    let fake_mpv = write_fake_mpv(tmp.path(), &spawn_log, 0, "ok");
+
+    // 1) 幂等后端：起播前调一次 + spawn 后延迟补发一次，日志含「补发暂停浏览器媒体」
+    let idem_pause = Arc::new(FakeMediaPause::new(true));
+    let mut cfg_idem = make_base_config(
+        &tmp,
+        PlatformBundle {
+            media_pause: Some(idem_pause.clone()),
+            ..PlatformBundle::unavailable()
+        },
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg_idem.bili_api_base = Some(srv.base_url.clone());
+    cfg_idem.initial_sessdata = Sessdata::new("FAKE_REPAUSE_SESS");
+    cfg_idem.media_repause_delay = Duration::from_millis(20);
+
+    let mut engine_idem = RealPlaybackEngine::new(cfg_idem, || {});
+    let (tx, rx) = mpsc::channel();
+    engine_idem.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+    let evs = collect_events_until(&rx, Duration::from_secs(2), |e| {
+        e.iter()
+            .any(|x| matches!(x, EngineEvent::Log(s) if s.contains("补发暂停浏览器媒体")))
+    });
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("暂停浏览器媒体：已发送 Pause"))));
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("补发暂停浏览器媒体"))));
+    assert_eq!(idem_pause.calls.load(Ordering::Acquire), 2);
+    drop(engine_idem);
+
+    // 2) 非幂等后端（Windows 切换键模型）：只调一次，绝不补发
+    let non_idem_pause = Arc::new(FakeMediaPause::new(false));
+    let mut cfg_non = make_base_config(
+        &tmp,
+        PlatformBundle {
+            media_pause: Some(non_idem_pause.clone()),
+            ..PlatformBundle::unavailable()
+        },
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg_non.bili_api_base = Some(srv.base_url.clone());
+    cfg_non.initial_sessdata = Sessdata::new("FAKE_REPAUSE_SESS");
+    cfg_non.media_repause_delay = Duration::from_millis(20);
+
+    let mut engine_non = RealPlaybackEngine::new(cfg_non, || {});
+    let (tx2, rx2) = mpsc::channel();
+    engine_non.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx2,
+    );
+    thread::sleep(Duration::from_millis(100));
+    let evs2: Vec<EngineEvent> = rx2.try_iter().collect();
+    assert!(evs2
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("无法确认"))));
+    assert!(evs2
+        .iter()
+        .all(|e| !matches!(e, EngineEvent::Log(s) if s.contains("补发暂停浏览器媒体"))));
+    assert_eq!(non_idem_pause.calls.load(Ordering::Acquire), 1);
+    drop(engine_non);
+}
+
+#[cfg(unix)]
+#[test]
+fn media_pause_skips_non_idempotent_when_page_paused_but_still_runs_idempotent() {
+    let tmp = TempDir::new("media_pause_flag");
+    let srv = spawn_bili_mock_server();
+    let spawn_log = tmp.path().join("mpv-spawns.log");
+    let fake_mpv = write_fake_mpv(tmp.path(), &spawn_log, 0, "ok");
+
+    // 1) 非幂等后端 + page_paused=true：跳过媒体键（调用 0 次）、打明确日志、mpv 照常 spawn
+    let non_idem_pause = Arc::new(FakeMediaPause::new(false));
+    let mut cfg_non = make_base_config(
+        &tmp,
+        PlatformBundle {
+            media_pause: Some(non_idem_pause.clone()),
+            ..PlatformBundle::unavailable()
+        },
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg_non.bili_api_base = Some(srv.base_url.clone());
+    cfg_non.initial_sessdata = Sessdata::new("FAKE_SKIP_PAUSE_SESS");
+    cfg_non.media_repause_delay = Duration::from_millis(20);
+
+    let mut engine_non = RealPlaybackEngine::new(cfg_non, || {});
+    let (tx_non, rx_non) = mpsc::channel();
+    engine_non.play_with_page_paused(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &PagePausedFlag::new(true),
+        &tx_non,
+    );
+    thread::sleep(Duration::from_millis(100));
+    let evs_non: Vec<EngineEvent> = rx_non.try_iter().collect();
+    assert_eq!(non_idem_pause.calls.load(Ordering::Acquire), 0);
+    assert!(
+        evs_non.iter().any(|e| matches!(
+            e,
+            EngineEvent::Log(s) if s.contains("脚本已暂停页面，跳过系统媒体键")
+        )),
+        "expected skip log, got: {evs_non:?}"
+    );
+    assert!(
+        spawn_log.exists(),
+        "mpv must still spawn when media pause is skipped"
+    );
+    let spawns_after_non = fs::read_to_string(&spawn_log).unwrap_or_default();
+    assert!(
+        !spawns_after_non.trim().is_empty(),
+        "fake mpv argv log must be non-empty"
+    );
+    assert!(
+        evs_non
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("已启动 mpv"))),
+        "expected MpvStarted log, got: {evs_non:?}"
+    );
+    drop(engine_non);
+
+    // 2) 幂等后端 + page_paused=true：照发首发 + 延迟补发（调用 2 次）
+    let idem_pause = Arc::new(FakeMediaPause::new(true));
+    let mut cfg_idem = make_base_config(
+        &tmp,
+        PlatformBundle {
+            media_pause: Some(idem_pause.clone()),
+            ..PlatformBundle::unavailable()
+        },
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg_idem.bili_api_base = Some(srv.base_url.clone());
+    cfg_idem.initial_sessdata = Sessdata::new("FAKE_IDEM_PAUSE_SESS");
+    cfg_idem.media_repause_delay = Duration::from_millis(20);
+
+    let mut engine_idem = RealPlaybackEngine::new(cfg_idem, || {});
+    let (tx_idem, rx_idem) = mpsc::channel();
+    engine_idem.play_with_page_paused(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &PagePausedFlag::new(true),
+        &tx_idem,
+    );
+    let evs_idem = collect_events_until(&rx_idem, Duration::from_secs(2), |e| {
+        e.iter()
+            .any(|x| matches!(x, EngineEvent::Log(s) if s.contains("补发暂停浏览器媒体")))
+    });
+    assert!(evs_idem
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("暂停浏览器媒体：已发送 Pause"))));
+    assert_eq!(idem_pause.calls.load(Ordering::Acquire), 2);
+    drop(engine_idem);
+}
+
+#[cfg(unix)]
+#[test]
+fn ytdlp_cancel_aborts_without_fallback_mpv_or_history() {
+    let tmp = TempDir::new("cancel_no_fallback");
+    let spawn_log = tmp.path().join("mpv-spawns.log");
+    let fake_mpv = write_fake_mpv(tmp.path(), &spawn_log, 0, "ok");
+
+    let started_marker = tmp.path().join("ytdlp-started");
+    let fake_ytdlp = tmp.path().join("fake-ytdlp-hang.sh");
+    let script = format!(
+        "#!/bin/sh\necho started > '{}'\nsleep 30\n",
+        started_marker.display()
+    );
+    fs::write(&fake_ytdlp, script).unwrap();
+    let mut perms = fs::metadata(&fake_ytdlp).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_ytdlp, perms).unwrap();
+
+    let token = CancelToken::new();
+    let token_trigger = token.clone();
+    let mut cfg = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg.ytdlp_path = Some(fake_ytdlp);
+    cfg.cancel_token = Some(token);
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+    let play_thread = thread::spawn(move || {
+        engine.play(
+            &MatchedLink {
+                kind: LinkKind::Youtube,
+                id: "dQw4w9WgXcQ".to_string(),
+                page: None,
+            },
+            &tx,
+        );
+        engine
+    });
+
+    // 等假 yt-dlp 真正跑起来后再触发取消
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !started_marker.exists() {
+        assert!(Instant::now() < deadline, "fake yt-dlp did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let t0 = Instant::now();
+    token_trigger.cancel();
+    let mut engine = play_thread.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "cancel play() took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let evs: Vec<EngineEvent> = rx.try_iter().collect();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("已取消"))),
+        "expected cancelled log, got: {evs:?}"
+    );
+    assert!(
+        evs.iter().all(|e| !matches!(e, EngineEvent::History(_))),
+        "cancelled play must not emit history: {evs:?}"
+    );
+    assert!(
+        !spawn_log.exists(),
+        "cancelled yt-dlp must NOT fallback to launching mpv"
+    );
+
+    // 再验证 B 站路径在令牌已取消时也不起播 mpv、不写历史
+    let srv = spawn_bili_mock_server();
+    let mut cfg_bili = make_base_config(
+        &tmp,
+        PlatformBundle::unavailable(),
+        &fake_mpv,
+        DevLogger::disabled(),
+    );
+    cfg_bili.bili_api_base = Some(srv.base_url.clone());
+    cfg_bili.initial_sessdata = Sessdata::new("FAKE_CANCEL_SESS");
+    cfg_bili.cancel_token = Some(token_trigger);
+    let mut engine_bili = RealPlaybackEngine::new(cfg_bili, || {});
+    let (tx_b, rx_b) = mpsc::channel();
+    engine_bili.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx_b,
+    );
+    let bili_evs: Vec<EngineEvent> = rx_b.try_iter().collect();
+    assert!(bili_evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("已取消"))));
+    assert!(bili_evs
+        .iter()
+        .all(|e| !matches!(e, EngineEvent::History(_))));
+    assert!(
+        !spawn_log.exists(),
+        "cancelled Bili playback must NOT launch mpv"
+    );
+    let _ = &mut engine;
 }

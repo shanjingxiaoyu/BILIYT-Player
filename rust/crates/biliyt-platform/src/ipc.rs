@@ -178,10 +178,19 @@ impl<S: Read + Write + Send> MpvEventStream for MpvJsonLineConn<S> {
 // ============================================================================
 
 /// 单实例间传递的热唤起消息（仅走本机 IPC，绝不经由剪贴板）。
+///
+/// 协议版本与兼容策略（刻意保持 `v == 1`，不升版本号、不加新消息类型）：
+/// - 为什么不升 `v`：旧实例解码器严格要求 `v == 1`，一旦升版本旧实例会直接拒收并丢失整条链接；
+///   而旧解码器只读取认识的字段，未知字段会被安全忽略，因此仅在 `open_url` 中增加可选字段 `page_paused`。
+/// - 四格兼容矩阵：
+///   1. 新冷启动 → 旧常驻：旧解码器忽略未知字段 `page_paused`，链接送到、标志丢弃，退回旧行为直至用户重启旧实例；
+///   2. 旧冷启动 → 新常驻：缺 `page_paused` 字段按 `false` 处理，链接正常播放；
+///   3. 新冷启动 → 新常驻：`page_paused` 标志完整保留；
+///   4. 无标志消息（`page_paused == false`）：编码时不输出 `page_paused` 键，与旧格式逐字一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationMessage {
-    /// 打开指定 `http(s)://` 链接。
-    OpenUrl { url: String },
+    /// 打开指定 `http(s)://` 链接。`page_paused` 为真表示油猴脚本已在页面上同步暂停视频。
+    OpenUrl { url: String, page_paused: bool },
     /// 将已运行主实例窗口提至前台。
     ShowWindow,
 }
@@ -226,16 +235,27 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// 将热唤起消息编码为版本化单行 JSON（末尾带 `\n`）。
 ///
-/// 编码前校验 `OpenUrl` 仅放行 `http(s)://` 且总长度不超过 [`ACTIVATION_MAX_BYTES`]。
+/// - 编码前校验 `OpenUrl` 仅放行 `http(s)://` 且总长度不超过 [`ACTIVATION_MAX_BYTES`]；
+/// - 保持 `v == 1` 不变；`page_paused` 仅在为 `true` 时写入 `"page_paused":true`，
+///   为 `false` 时省略该键，确保无标志消息与旧格式逐字一致。
 pub fn encode_activation_message(msg: &ActivationMessage) -> PlatformResult<String> {
     let value = match msg {
-        ActivationMessage::OpenUrl { url } => {
+        ActivationMessage::OpenUrl { url, page_paused } => {
             let clean = validate_http_url(url)?;
-            json!({
-                "v": ACTIVATION_PROTOCOL_VERSION,
-                "type": "open_url",
-                "url": clean,
-            })
+            if *page_paused {
+                json!({
+                    "v": ACTIVATION_PROTOCOL_VERSION,
+                    "type": "open_url",
+                    "url": clean,
+                    "page_paused": true,
+                })
+            } else {
+                json!({
+                    "v": ACTIVATION_PROTOCOL_VERSION,
+                    "type": "open_url",
+                    "url": clean,
+                })
+            }
         }
         ActivationMessage::ShowWindow => {
             json!({
@@ -261,9 +281,11 @@ pub fn encode_activation_message(msg: &ActivationMessage) -> PlatformResult<Stri
 /// 严格执行：
 /// 1. 长度上限 [`ACTIVATION_MAX_BYTES`]（在解析 JSON 之前拦截）；
 /// 2. 拒绝内嵌换行符与畸形 JSON；
-/// 3. 校验版本号必须等于 [`ACTIVATION_PROTOCOL_VERSION`]；
+/// 3. 校验版本号必须等于 [`ACTIVATION_PROTOCOL_VERSION`]（保持 `v == 1`，原因见 [`ActivationMessage`]）；
 /// 4. 仅识别 `"open_url"` 与 `"show_window"`，未知类型一律拒绝；
-/// 5. `"open_url"` 必须再次通过 [`validate_http_url`] 校验，仅放行 `http(s)://`。
+/// 5. `"open_url"` 必须再次通过 [`validate_http_url`] 校验，仅放行 `http(s)://`；
+/// 6. 可选字段 `"page_paused"` 仅在 JSON 布尔 `true` 时视为真，缺字段、`false`、非布尔值一律按 `false`
+///    处理且链接照收（绝不因标志写乱而丢弃链接）；`"show_window"` 忽略该字段。
 pub fn decode_activation_message(raw_line: &str) -> PlatformResult<ActivationMessage> {
     if raw_line.len() > ACTIVATION_MAX_BYTES {
         return Err(PlatformError::InvalidData(format!(
@@ -311,7 +333,11 @@ pub fn decode_activation_message(raw_line: &str) -> PlatformResult<ActivationMes
                 PlatformError::InvalidData("open_url 消息缺少字符串字段 url".to_string())
             })?;
             let url = validate_http_url(raw_url)?;
-            Ok(ActivationMessage::OpenUrl { url })
+            let page_paused = obj
+                .get("page_paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(ActivationMessage::OpenUrl { url, page_paused })
         }
         "show_window" => Ok(ActivationMessage::ShowWindow),
         other => Err(PlatformError::InvalidData(format!(

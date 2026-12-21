@@ -23,7 +23,7 @@ biliyt-core  ←  biliyt-net / biliyt-platform  ←  biliyt-runtime  ←  biliyt
 | `biliyt-platform` | 跨平台抽象与原生后端：冻结 10 个平台 trait、通用 `.env`（`0600` 原子写）/ IPC 编解码 / 三步清退与切集代次协调器；`linux/` 与 `win/` 各自实现原生剪贴板、单实例、系统代理、硬件探测、进程守卫、mpv IPC、媒体键暂停、协议注册、依赖检查 |
 | `biliyt-runtime` | 共享播放运行时：单份 B 站 / YouTube 播放编排、配置红线校验与运行时 `mpv.conf` 合并、代理与设备画像解析、依赖检查（供 CLI 与 App 共用，绝不引入 GUI 框架） |
 | `biliyt-cli` | 无头命令行工具（二进制名 `biliyt-cli`）：提供 `play`、`login`、`probe-device`、`check-deps` 子命令 |
-| `biliyt-app` | `egui`/`eframe`（Glow）桌面 GUI 与系统托盘（打包二进制改名为 `BiliYTPlayer` / `BiliYTPlayer.exe`），支持 `--register-protocol`、`--unregister-protocol` 与 `biliyt://` 启动参数 |
+| `biliyt-app` | `egui`/`eframe`（Glow）桌面 GUI（打包二进制改名为 `BiliYTPlayer` / `BiliYTPlayer.exe`），无系统托盘，关闭主窗口即停监听并真退出（正在播的 `mpv` 不关闭，但退出后切集与自动连播不再可用）；支持 `--register-protocol`、`--unregister-protocol` 与 `biliyt://` 启动参数 |
 
 ---
 
@@ -191,7 +191,6 @@ cd BiliYTPlayer-v4.0.0-linux-x86_64
 | `BILIYT_PASSPORT_BASE` | 覆盖 B 站扫码 API 基础地址（**仅限 loopback**，测试 mock 用） |
 | `BILIYT_PROXY` | 显式覆盖代理 URL（优先于 `HTTPS_PROXY` 与系统代理） |
 | `BILIYT_NO_PROXY` | 设为 `1` / `true` / `TRUE` / `yes` 时禁用代理探测（直连） |
-| `BILIYT_NO_TRAY` | 设为 `1` 时禁用系统托盘，关闭窗口直接退出 |
 | `BILIYTPLAYER_LOG` | 设为 `1` 时在 Release 构建也开启开发日志（`app-dev.log` 与 `mpv.log`，Unix 下收紧为 `0600`；默认 Release 完全静默）。注意：`mpv.log` 可能包含命令行中的 `SESSDATA` 等凭据，切勿外传 |
 
 ---

@@ -208,7 +208,7 @@ impl ClipboardWatch {
 ///
 /// - **实现方**：T10（Windows 后端）、T13（Linux X11/Wayland 后端）。
 /// - **调用方预期**：GUI 启动时先查 [`ClipboardWatcher::capability`] 决定是否提示受限原因；
-///   「从剪贴板播放」按钮调用 [`ClipboardWatcher::read_text`]；后台监听经 `mpsc` 投递文本事件并可用句柄停止。
+///   「刷新监听」主动读取调用 [`ClipboardWatcher::read_text`]；后台监听经 `mpsc` 投递文本事件并可用句柄停止。
 /// - **线程退出契约**：后台监听线程在停止标志置位后必须在约 1 秒内退出（阻塞等待须配合超时或
 ///   [`WorkerHandle::with_on_stop`] 唤醒），否则 `WorkerHandle` 丢弃 `join` 会导致 GUI 退出挂死。
 /// - **失败语义**：剪贴板本身为空或非文本可返回 `Ok(String::new())`；底层打不开剪贴板或环境不支持必须返回 `Err`，
@@ -217,7 +217,7 @@ pub trait ClipboardWatcher: Send + Sync {
     /// 查询当前环境的后台剪贴板监听能力。
     fn capability(&self) -> ClipboardCapability;
 
-    /// 主动读取当前剪贴板文本（用于手动触发「从剪贴板播放」）。
+    /// 主动读取当前剪贴板文本（用于「刷新监听」主动读取）。
     fn read_text(&self) -> PlatformResult<String>;
 
     /// 启动后台剪贴板监听，以不短于 `poll_interval` 的节奏通过通道投递文本事件。
@@ -661,16 +661,89 @@ pub fn filter_owned_mpv_pids(
 // 7. MediaPause
 // ============================================================================
 
+/// 浏览器媒体暂停结果报告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaPauseReport {
+    /// 已尝试向一个或多个浏览器媒体会话发送暂停指令（可附带个别失败明细）。
+    Paused {
+        targets: Vec<String>,
+        failures: Vec<(String, String)>,
+    },
+    /// 会话总线可用，但未发现浏览器媒体会话。
+    NoBrowserSession,
+    /// 暂停能力不可用（如无 D-Bus 会话总线、ListNames 失败等）。
+    Unavailable { reason: String },
+    /// 已发送系统级切换键（如 Windows `VK_MEDIA_PLAY_PAUSE`），系统不回告结果，无法确认。
+    SentUnconfirmed { note: String },
+}
+
+impl MediaPauseReport {
+    /// 格式化为一行面向用户的中文日志；`is_retry` 为 `true` 时标明是延迟补发。
+    pub fn format_log(&self, is_retry: bool) -> String {
+        let prefix = if is_retry {
+            "[*] 补发暂停浏览器媒体"
+        } else {
+            "[*] 暂停浏览器媒体"
+        };
+        match self {
+            MediaPauseReport::Paused { targets, failures } => {
+                let fail_text = if failures.is_empty() {
+                    None
+                } else {
+                    Some(
+                        failures
+                            .iter()
+                            .map(|(t, r)| format!("{t}（{r}）"))
+                            .collect::<Vec<_>>()
+                            .join("、"),
+                    )
+                };
+                match (targets.is_empty(), fail_text) {
+                    (false, None) => {
+                        format!("{prefix}：已发送 Pause 到 {}", targets.join("、"))
+                    }
+                    (false, Some(f)) => {
+                        format!(
+                            "{prefix}：已发送 Pause 到 {}；失败：{f}",
+                            targets.join("、")
+                        )
+                    }
+                    (true, Some(f)) => {
+                        format!("{prefix}：发送 Pause 失败：{f}")
+                    }
+                    (true, None) => {
+                        format!("{prefix}：未发现浏览器媒体会话")
+                    }
+                }
+            }
+            MediaPauseReport::NoBrowserSession => {
+                format!("{prefix}：未发现浏览器媒体会话")
+            }
+            MediaPauseReport::Unavailable { reason } => {
+                format!("{prefix}：不可用（{reason}）")
+            }
+            MediaPauseReport::SentUnconfirmed { note } => {
+                format!("{prefix}：{note}")
+            }
+        }
+    }
+}
+
 /// 暂停浏览器当前播放媒体的契约。
 ///
-/// - **实现方**：T10（Windows 媒体键）、T13（Linux MPRIS 暂停浏览器播放器）。
-/// - **失败语义（遵循 legacy 静默约定）**：起播前暂停浏览器视频是尽力而为的体验优化，
-///   底层缺失或失败不得阻断主起播流程，因此不返回 `PlatformResult`。
-///   返回值 `bool` 仅表明「是否能确认已发出暂停信号」（`true` = 已发出，`false` = 未发出或静默失败），
-///   供 GUI 按需记录辅助日志。
+/// - **实现方**：Windows 媒体键、Linux MPRIS 暂停浏览器播放器。
+/// - **失败语义**：起播前暂停浏览器视频不得阻断主起播流程，因此不返回 `PlatformResult`，
+///   而是返回可观测的 [`MediaPauseReport`] 供运行时写入状态日志。
 pub trait MediaPause: Send + Sync {
-    /// 尝试暂停浏览器媒体播放；确认发出返回 `true`，否则静默返回 `false`。
-    fn pause_browser_media(&self) -> bool;
+    /// 尝试暂停浏览器媒体播放并返回结果报告。
+    fn pause_browser_media(&self) -> MediaPauseReport;
+
+    /// 暂停操作是否幂等（只有幂等后端才允许在 mpv spawn 后延迟补发一次）。
+    ///
+    /// 默认 `false`；Windows 的 `VK_MEDIA_PLAY_PAUSE` 是切换键，绝不可补发。
+    fn is_idempotent(&self) -> bool {
+        false
+    }
 }
 
 // ============================================================================

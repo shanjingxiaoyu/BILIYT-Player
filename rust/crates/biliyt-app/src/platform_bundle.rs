@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use biliyt_core::link::ProtocolLaunch;
 use biliyt_platform::{
     acquire_or_forward_activation, resolve_proxy, ClipboardCapability, ClipboardWatch,
     ClipboardWatcher, CredentialStore, DepChecker, HardwareProbe, MediaPause, MpvIpc,
@@ -107,7 +108,7 @@ impl PlatformBundle {
         }
     }
 
-    /// 主动读取一次剪贴板文本（用于「从剪贴板播放」按钮）。
+    /// 主动读取一次剪贴板文本（用于「刷新监听」主动读取）。
     pub fn read_clipboard_text(&self) -> PlatformResult<String> {
         let Some(cb) = self.clipboard.as_ref() else {
             return Err(PlatformError::Unsupported(
@@ -120,12 +121,12 @@ impl PlatformBundle {
     /// 单实例抢占或热唤起转发（仅走本机 IPC，绝不碰剪贴板）。
     pub fn acquire_single_instance(
         &self,
-        launch_url: Option<&str>,
+        launch: Option<&ProtocolLaunch>,
     ) -> PlatformResult<Option<StartupAction>> {
         let Some(si) = self.single_instance.as_ref() else {
             return Ok(None);
         };
-        acquire_or_forward_activation(&**si, launch_url).map(Some)
+        acquire_or_forward_activation(&**si, launch).map(Some)
     }
 
     /// 注册 `biliyt://` 自定义协议（失败返回 Err，启动路径仅记日志不阻断）。
@@ -183,6 +184,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
+    use biliyt_core::link::ProtocolLaunch;
     use biliyt_platform::{
         ActivationMessage, ClipboardEvent, SingleInstanceListener, SingleInstanceOutcome,
         WorkerHandle,
@@ -304,11 +306,21 @@ mod tests {
             })),
             ..PlatformBundle::unavailable()
         };
+        let launch = ProtocolLaunch {
+            url: "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+            page_paused: true,
+        };
         let action = bundle
-            .acquire_single_instance(Some("https://www.bilibili.com/video/BV1xx411c7mD"))
+            .acquire_single_instance(Some(&launch))
             .unwrap()
             .unwrap();
-        assert!(matches!(action, StartupAction::Forwarded(_)));
+        assert!(matches!(
+            action,
+            StartupAction::Forwarded(ActivationMessage::OpenUrl {
+                page_paused: true,
+                ..
+            })
+        ));
         assert!(forwarded.load(Ordering::Acquire));
     }
 }

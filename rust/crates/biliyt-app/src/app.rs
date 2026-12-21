@@ -1,17 +1,18 @@
-//! egui 主窗口壳与平台/引擎/托盘/扫码接线（对齐 legacy 480×420 布局）。
+//! egui 主窗口壳与平台/引擎/扫码接线（对齐 legacy 480×420 布局）。
 //!
 //! 线程规则（红线 12）：主线程只负责绘制 UI 与排空 channel；
 //! 所有后台线程（剪贴板监听、单实例热唤起、播放工作线程、扫码轮询）
 //! 只往 channel 投纯数据并调用 `ctx.request_repaint()`。
 //!
-//! 退出规则（红线 13）：关闭主程序只停止自己的监听句柄与工作线程，绝不杀 mpv。
+//! 退出规则（红线 13）：无系统托盘，关闭主窗口直接停止自身监听句柄与工作线程并退出，
+//! 绝不杀正在播放的 mpv（但退出后切集与自动连播不再可用）。
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use biliyt_core::link::MatchedLink;
+use biliyt_core::link::{MatchedLink, ProtocolLaunch};
 use biliyt_core::qr::QrTransport;
 use biliyt_platform::{
     resolve_env_path_from_env, ActivationMessage, ClipboardWatch, DepCheckRequest, DepChecker,
@@ -24,17 +25,11 @@ use eframe::egui::{
 };
 
 use crate::dev_log::DevLogger;
-use crate::engine::{EngineEvent, PlaybackEngine, PlaybackWorker};
+use crate::engine::{EngineEvent, EnqueueResult, PlaybackEngine, PlaybackWorker};
 use crate::fonts;
 use crate::platform_bundle::{ClipboardStartResult, PlatformBundle};
 use crate::qr_dialog::{show_qr_modal, QrAction, QrDialogState, QrLoginMode, QrTimings};
 use crate::state::{current_local_hms_hm, format_clipboard_unsupported, AppState, MonitorStatus};
-use crate::tray::{
-    decide_close_action, hide_window_message, is_wayland_session, minimize_window_message,
-    should_restore_on_tray_lost, tray_lost_restore_message, CloseDecision, MinimizeTracker,
-    TrayHandle,
-};
-use crate::tray_hook::{TrayCommand, TrayHook};
 use crate::version;
 
 /// 主窗口固定宽度（对齐 legacy 480×420）。
@@ -242,9 +237,48 @@ pub fn format_dep_check_logs(report: &DepsReport) -> Vec<String> {
     lines
 }
 
+/// 点击「刷新监听」主动读取剪贴板后的四态结果（纯判定输出，供 GUI 与单元测试共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshClipboardOutcome {
+    Matched { link: MatchedLink, log: String },
+    NoLink { log: String },
+    Unsupported { log: String },
+    ReadError { log: String },
+}
+
+/// 处理「刷新监听」后的剪贴板主动读取结果（不依赖 egui 或真剪贴板）。
+pub fn handle_refresh_clipboard_result(
+    read_result: Result<String, PlatformError>,
+    state: &mut AppState,
+) -> RefreshClipboardOutcome {
+    match read_result {
+        Ok(text) => {
+            if let Some(link) = state.enqueue_manual_clipboard(&text) {
+                RefreshClipboardOutcome::Matched {
+                    log: format!("[*] 从剪贴板触发播放：{}:{}", link.kind.as_str(), link.id),
+                    link,
+                }
+            } else {
+                RefreshClipboardOutcome::NoLink {
+                    log: "[*] 剪贴板中未识别到 B 站或 YouTube 链接。".to_string(),
+                }
+            }
+        }
+        Err(PlatformError::Unsupported(reason)) => RefreshClipboardOutcome::Unsupported {
+            log: format!(
+                "[!] {}",
+                format_clipboard_unsupported("读取剪贴板失败：", &reason)
+            ),
+        },
+        Err(err) => RefreshClipboardOutcome::ReadError {
+            log: format!("[!] 读取剪贴板失败：{err}"),
+        },
+    }
+}
+
 /// 处理窗口内粘贴事件（`egui::Event::Paste`，Ctrl+V）：
 /// - 扫码弹窗打开时不触发播放；
-/// - 走与「从剪贴板播放」按钮完全一致的手动语义（`enqueue_manual_clipboard`，绕过去重）；
+/// - 走与「刷新监听」主动读取一致的手动语义（`enqueue_manual_clipboard`，绕过去重）；
 /// - 识别到链接返回入队列表并记日志，未识别到仅记一条日志不打扰。
 pub fn handle_window_paste_texts(
     pasted_texts: &[String],
@@ -287,10 +321,8 @@ impl QrTransport for BoxedQrTransport {
 pub struct AppConfig {
     pub bundle: PlatformBundle,
     pub engine: Box<dyn PlaybackEngine>,
-    pub initial_url: Option<String>,
+    pub initial_url: Option<ProtocolLaunch>,
     pub activation_listener: Option<SingleInstanceListener>,
-    pub tray_hook: Option<TrayHook>,
-    pub tray_handle: Option<TrayHandle>,
     pub qr_transport_factory: Option<QrTransportFactory>,
     /// 扫码成功后在后台线程验证 `SESSDATA` 的验证器（`None` 时跳过远端验证并告警）。
     pub sessdata_verifier: Option<SessdataVerifier>,
@@ -307,10 +339,6 @@ pub struct BiliYtApp {
     worker: PlaybackWorker,
     clipboard_watch: Option<ClipboardWatch>,
     activation_listener: Option<SingleInstanceListener>,
-    tray_hook: Option<TrayHook>,
-    tray_handle: Option<TrayHandle>,
-    prev_tray_active: bool,
-    minimize_tracker: MinimizeTracker,
     qr_transport_factory: Option<QrTransportFactory>,
     sessdata_verifier: Option<SessdataVerifier>,
     pending_verify: Option<SessdataVerifyTask>,
@@ -349,10 +377,6 @@ impl BiliYtApp {
             wake_ctx.request_repaint();
         });
 
-        let prev_tray_active = config
-            .tray_handle
-            .as_ref()
-            .is_some_and(TrayHandle::is_active);
         let mut app = Self {
             state: AppState::default(),
             qr_dialog: QrDialogState::closed(),
@@ -360,10 +384,6 @@ impl BiliYtApp {
             worker,
             clipboard_watch: None,
             activation_listener: config.activation_listener,
-            tray_hook: config.tray_hook,
-            tray_handle: config.tray_handle,
-            prev_tray_active,
-            minimize_tracker: MinimizeTracker::new(),
             qr_transport_factory: config.qr_transport_factory,
             sessdata_verifier: config.sessdata_verifier,
             pending_verify: None,
@@ -387,7 +407,7 @@ impl BiliYtApp {
         app
     }
 
-    fn init_runtime(&mut self, initial_url: Option<String>) {
+    fn init_runtime(&mut self, initial_url: Option<ProtocolLaunch>) {
         let missing = self.bundle.missing_capabilities();
         if !missing.is_empty() {
             self.log_msg(&format!(
@@ -489,15 +509,16 @@ impl BiliYtApp {
             }
         }
 
-        // 处理冷启动 biliyt:// 链接
-        if let Some(url) = initial_url {
-            if let Some(link) = self.state.enqueue_protocol_url(&url) {
+        // 处理冷启动 biliyt:// 链接（保留脚本暂停标志）
+        if let Some(launch) = initial_url {
+            if let Some(link) = self.state.enqueue_protocol_url(&launch.url) {
                 self.log_msg(&format!(
                     "[*] 收到协议唤起链接，已入队：{}:{}",
                     link.kind.as_str(),
                     link.id
                 ));
-                self.worker.enqueue(link);
+                self.worker
+                    .enqueue_with_page_paused(link, launch.page_paused);
             }
         }
     }
@@ -508,35 +529,22 @@ impl BiliYtApp {
         self.state.push_log(hms, msg);
     }
 
-    fn trigger_manual_clipboard_play(&mut self) {
-        match self.bundle.read_clipboard_text() {
-            Ok(text) => {
-                if let Some(link) = self.state.enqueue_manual_clipboard(&text) {
-                    self.log_msg(&format!(
-                        "[*] 从剪贴板触发播放：{}:{}",
-                        link.kind.as_str(),
-                        link.id
-                    ));
-                    self.worker.enqueue(link);
-                } else {
-                    self.log_msg("[*] 剪贴板中未识别到 B 站或 YouTube 链接。");
-                }
-            }
-            Err(PlatformError::Unsupported(reason)) => {
-                self.log_msg(&format!(
-                    "[!] {}",
-                    format_clipboard_unsupported("读取剪贴板失败：", &reason)
-                ));
-            }
-            Err(err) => {
-                self.log_msg(&format!("[!] 读取剪贴板失败：{err}"));
-            }
-        }
-    }
-
     fn trigger_refresh(&mut self) {
         let (hms, _) = current_local_hms_hm();
         self.state.refresh_monitor(hms);
+        match handle_refresh_clipboard_result(self.bundle.read_clipboard_text(), &mut self.state) {
+            RefreshClipboardOutcome::Matched { link, log } => match self.worker.enqueue(link) {
+                EnqueueResult::Enqueued => self.log_msg(&log),
+                EnqueueResult::Coalesced => {
+                    self.log_msg("[*] 同一链接正在起播或刚刚触发，已合并重复请求。");
+                }
+            },
+            RefreshClipboardOutcome::NoLink { log }
+            | RefreshClipboardOutcome::Unsupported { log }
+            | RefreshClipboardOutcome::ReadError { log } => {
+                self.log_msg(&log);
+            }
+        }
     }
 
     fn start_qr_login(&mut self, mode: QrLoginMode) {
@@ -610,35 +618,38 @@ impl BiliYtApp {
     }
 
     fn show_main_window(&mut self, ctx: &egui::Context) {
-        self.minimize_tracker.mark_restoring();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        if let Some(tray) = self.tray_hook.as_ref() {
-            tray.set_visible(true);
-        }
-    }
-
-    fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.minimize_tracker.mark_hidden();
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        // Wayland has no client-side hide: winit set_visible is a no-op there
-        // (verified in an isolated GNOME Shell 50 session, 2026-12-21: the
-        // close button logged "minimized to tray" while the window stayed on
-        // screen). Minimizing is the only way to get the window off screen.
-        // X11/Windows already unmapped it above, so this is harmless there.
-        // Restore is compositor-owned on Wayland: winit cannot unminimize
-        // or focus a window there, so the tray show item cannot bring it
-        // back. The user restores it from the dash or overview, where a
-        // minimized window still appears (verified in the same session).
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-        if let Some(tray) = self.tray_hook.as_ref() {
-            tray.set_visible(false);
-        }
     }
 
     fn drain_background_channels(&mut self, ctx: &egui::Context) {
-        // 1. 剪贴板后台监听事件
+        // 1. 单实例热唤起消息（必须先于剪贴板排空：同一帧里两边都到达时，让带 page_paused
+        //    标志的协议请求先入队并写入 deduper，随后剪贴板兜底会被挡住，避免标志丢失）
+        let mut activations = Vec::new();
+        if let Some(listener) = self.activation_listener.as_ref() {
+            while let Ok(msg) = listener.receiver.try_recv() {
+                activations.push(msg);
+            }
+        }
+        for msg in activations {
+            match msg {
+                ActivationMessage::ShowWindow => self.show_main_window(ctx),
+                ActivationMessage::OpenUrl { url, page_paused } => {
+                    if let Some(link) = self.state.enqueue_protocol_url(&url) {
+                        self.log_msg(&format!(
+                            "[*] 收到外部唤起链接：{}:{}",
+                            link.kind.as_str(),
+                            link.id
+                        ));
+                        self.worker.enqueue_with_page_paused(link, page_paused);
+                    }
+                    self.show_main_window(ctx);
+                }
+            }
+        }
+
+        // 2. 剪贴板后台监听事件（无脚本参与，page_paused 恒为 false）
         let mut cb_texts = Vec::new();
         let mut cb_disconnected = false;
         if let Some(watch) = self.clipboard_watch.as_ref() {
@@ -666,30 +677,6 @@ impl BiliYtApp {
             self.log_msg("[!] 剪贴板监听线程意外结束。");
         }
 
-        // 2. 单实例热唤起消息
-        let mut activations = Vec::new();
-        if let Some(listener) = self.activation_listener.as_ref() {
-            while let Ok(msg) = listener.receiver.try_recv() {
-                activations.push(msg);
-            }
-        }
-        for msg in activations {
-            match msg {
-                ActivationMessage::ShowWindow => self.show_main_window(ctx),
-                ActivationMessage::OpenUrl { url } => {
-                    if let Some(link) = self.state.enqueue_protocol_url(&url) {
-                        self.log_msg(&format!(
-                            "[*] 收到外部唤起链接：{}:{}",
-                            link.kind.as_str(),
-                            link.id
-                        ));
-                        self.worker.enqueue(link);
-                    }
-                    self.show_main_window(ctx);
-                }
-            }
-        }
-
         // 3. 播放引擎回投事件
         for ev in self.worker.drain_events() {
             match ev {
@@ -698,46 +685,14 @@ impl BiliYtApp {
             }
         }
 
-        // 4. 托盘状态日志与命令接缝
-        let tray_logs = self
-            .tray_handle
-            .as_ref()
-            .map(TrayHandle::drain_status_logs)
-            .unwrap_or_default();
-        for msg in tray_logs {
-            self.log_msg(&msg);
-        }
-        let tray_cmds = self
-            .tray_hook
-            .as_ref()
-            .map(TrayHook::drain)
-            .unwrap_or_default();
-        for cmd in tray_cmds {
-            match cmd {
-                TrayCommand::ShowWindow => self.show_main_window(ctx),
-                TrayCommand::HideWindow => {
-                    self.hide_to_tray(ctx);
-                    // 以前托盘点隐藏不记日志，用户看不出发生了什么，
-                    // 更不知道 Wayland 下该去哪儿把窗口找回来。
-                    self.log_msg(hide_window_message(is_wayland_session()));
-                }
-                TrayCommand::PlayFromClipboard => self.trigger_manual_clipboard_play(),
-                TrayCommand::Relogin => {
-                    self.show_main_window(ctx);
-                    self.start_qr_login(QrLoginMode::Relogin);
-                }
-                TrayCommand::Quit => self.request_quit(),
-            }
-        }
-
-        // 5. 扫码模态窗驱动
+        // 4. 扫码模态窗驱动
         if self.qr_dialog.is_open() {
             let now = self.clock_origin.elapsed();
             let act = self.qr_dialog.tick(now);
             self.handle_qr_action(act);
         }
 
-        // 6. 后台登录态验证结果（R4：验证通过才落盘并热更新引擎与切集上下文）
+        // 5. 后台登录态验证结果（R4：验证通过才落盘并热更新引擎与切集上下文）
         let verify_outcome = self
             .pending_verify
             .as_mut()
@@ -757,7 +712,7 @@ impl BiliYtApp {
             }
         }
 
-        // 7. 后台依赖检查结果
+        // 6. 后台依赖检查结果
         let dep_outcome = self.pending_dep_check.as_mut().and_then(DepCheckTask::poll);
         if let Some(res) = dep_outcome {
             self.pending_dep_check = None;
@@ -799,45 +754,20 @@ impl BiliYtApp {
         if let Some(listener) = self.activation_listener.take() {
             listener.stop();
         }
-        if let Some(mut tray_handle) = self.tray_handle.take() {
-            tray_handle.shutdown();
-        }
         self.worker.stop();
+        self.log_msg("[*] 正在退出：后台监听已停止，正在播放的 mpv 不会关闭，但退出后切集与自动连播将不再可用。");
     }
 }
 
 impl eframe::App for BiliYtApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_background_channels(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.state.request_exit();
+            self.shutdown_handles();
+            return;
+        }
 
-        let tray_active = self.tray_handle.as_ref().is_some_and(TrayHandle::is_active);
-        let exiting = self.state.is_exit_requested();
-        if should_restore_on_tray_lost(
-            self.prev_tray_active,
-            tray_active,
-            self.minimize_tracker.is_hidden(),
-            exiting,
-        ) {
-            self.show_main_window(ctx);
-            self.log_msg(tray_lost_restore_message(is_wayland_session()));
-        }
-        self.prev_tray_active = tray_active;
-        if ctx.input(|i| i.viewport().close_requested())
-            && decide_close_action(tray_active, exiting) == CloseDecision::HideToTray
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
-            self.log_msg(hide_window_message(is_wayland_session()));
-        }
-        let minimized = ctx.input(|i| i.viewport().minimized);
-        if self
-            .minimize_tracker
-            .observe(minimized, tray_active, exiting)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            self.hide_to_tray(ctx);
-            self.log_msg(minimize_window_message(is_wayland_session()));
-        }
+        self.drain_background_channels(ctx);
 
         // 窗口内粘贴（Ctrl+V -> egui::Event::Paste）：GNOME Wayland 无后台剪贴板时的主手动入口
         let pasted: Vec<String> = ctx.input(|i| {
@@ -870,10 +800,7 @@ impl eframe::App for BiliYtApp {
             || self.pending_dep_check.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.clipboard_watch.is_some()
-            || self.activation_listener.is_some()
-            || self.tray_hook.is_some()
-        {
+        } else if self.clipboard_watch.is_some() || self.activation_listener.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -891,9 +818,6 @@ impl eframe::App for BiliYtApp {
             .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("从剪贴板播放").clicked() {
-                        self.trigger_manual_clipboard_play();
-                    }
                     let refresh_enabled = self.state.is_refresh_enabled();
                     if ui
                         .add_enabled(refresh_enabled, egui::Button::new("刷新监听"))
@@ -904,11 +828,6 @@ impl eframe::App for BiliYtApp {
                     if ui.button("重新登录").clicked() {
                         self.start_qr_login(QrLoginMode::Relogin);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("退出").clicked() {
-                            self.request_quit();
-                        }
-                    });
                 });
             });
 
@@ -1396,5 +1315,60 @@ mod tests {
         let ok_lines = format_dep_check_logs(&ok_rep);
         assert_eq!(ok_lines.len(), 1);
         assert!(ok_lines[0].contains("依赖检查通过"));
+    }
+
+    #[test]
+    fn refresh_clipboard_four_states_and_dedup_clear() {
+        let mut state = AppState::default();
+        let url = "https://www.bilibili.com/video/BV1xx411c7mD";
+
+        // 先让后台监听消费一次，确认去重已生效
+        assert!(state.enqueue_from_clipboard(url).is_some());
+        assert!(state.enqueue_from_clipboard(url).is_none());
+
+        // 刷新清去重并记日志
+        state.refresh_monitor("12:00:00");
+        assert!(state.logs().back().unwrap().message.contains("已刷新监听"));
+
+        // 1) 有链接：返回 Matched，日志沿用原文案，同时写入 deduper 避免后台重复起播
+        match handle_refresh_clipboard_result(Ok(url.to_string()), &mut state) {
+            RefreshClipboardOutcome::Matched { link, log } => {
+                assert_eq!(link.id, "BV1xx411c7mD");
+                assert_eq!(log, "[*] 从剪贴板触发播放：bili:BV1xx411c7mD");
+            }
+            other => panic!("expected Matched, got {other:?}"),
+        }
+        assert!(state.enqueue_from_clipboard(url).is_none());
+
+        // 2) 没链接
+        match handle_refresh_clipboard_result(Ok("plain text".to_string()), &mut state) {
+            RefreshClipboardOutcome::NoLink { log } => {
+                assert_eq!(log, "[*] 剪贴板中未识别到 B 站或 YouTube 链接。");
+            }
+            other => panic!("expected NoLink, got {other:?}"),
+        }
+
+        // 3) Unsupported：包含 Ctrl+V 与 biliyt:// 引导
+        match handle_refresh_clipboard_result(
+            Err(PlatformError::Unsupported("无 data-control".to_string())),
+            &mut state,
+        ) {
+            RefreshClipboardOutcome::Unsupported { log } => {
+                assert!(log.contains("读取剪贴板失败：无 data-control"));
+                assert!(log.contains("Ctrl+V"));
+                assert!(log.contains("biliyt://"));
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+
+        // 4) 其他读失败
+        let err = PlatformError::Other("clipboard busy".to_string());
+        let expected = format!("[!] 读取剪贴板失败：{err}");
+        match handle_refresh_clipboard_result(Err(err), &mut state) {
+            RefreshClipboardOutcome::ReadError { log } => {
+                assert_eq!(log, expected);
+            }
+            other => panic!("expected ReadError, got {other:?}"),
+        }
     }
 }
