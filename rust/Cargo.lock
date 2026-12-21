@@ -258,7 +258,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "biliyt-app"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "biliyt-core",
  "biliyt-net",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "biliyt-cli"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "biliyt-core",
  "biliyt-net",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "biliyt-core"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "md-5",
  "serde_json",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "biliyt-net"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "biliyt-core",
  "reqwest",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "biliyt-platform"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "biliyt-core",
  "libc",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "biliyt-runtime"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "biliyt-core",
  "biliyt-net",

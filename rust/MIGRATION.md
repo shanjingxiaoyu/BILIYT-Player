@@ -1,4 +1,4 @@
-# 从 Python 版迁移到 Rust 版（BiliYTPlayer v0.1.0）
+# 从 Python 版迁移到 Rust 版（BiliYTPlayer v4.0.0）
 
 > 适用对象：正在使用现版 Python `BiliYTPlayer`（`legacy/version.py` 记为 `3.2.3`，桌面发布包沿用 `v3.2.4` 布局）的用户。
 
@@ -7,7 +7,7 @@
 - **油猴脚本零改动，不用重装。**
 - **登录凭据（`.env`）新旧共用，免重登。**
 - **不需要再跑独立的 `biliyt-forwarder.exe` 转发器**：Rust 版 `BiliYTPlayer` 原生支持 `biliyt://` 协议与单实例热唤起。
-- 当前版本为 `0.1.0`，部分交互/真机项仍在收口中，切换前请先看文末「已知差异与未验证项」。
+- **Rust 版 4.0 接替 Python v3.2.4**：当前版本号 `4.0.0`，这是一次大修，不是在 3.2.x 上打补丁。部分交互/真机项仍在收口中，切换前请先看文末「已知差异与未验证项」。
 
 ---
 
@@ -60,13 +60,13 @@ Rust 版与 Python 版读取同一路径、同一格式的 `.env`（含 `SESSDAT
 
 ### Windows
 
-1. 解压 `BiliYTPlayer-v0.1.0-win64.zip` 到固定目录（移动目录后重新启动一次即可自动更新协议路径）。
+1. 解压 `BiliYTPlayer-v4.0.0-win64.zip` 到固定目录（移动目录后重新启动一次即可自动更新协议路径）。
 2. 确保先退出旧版 Python `BiliYTPlayer.exe`（两者刻意共用单实例互斥体 `Local\BiliYTPlayer_SingleInstance`，避免双开抢占 `mpv` 管道）。
 3. 双击 `BiliYTPlayer.exe` 启动，程序会自动把 `HKCU\Software\Classes\biliyt` 更新指向当前 exe；也可显式执行 `.\BiliYTPlayer.exe --register-protocol`。
 
 ### Linux
 
-1. 解压 `BiliYTPlayer-v0.1.0-linux-x86_64.tar.gz` 并运行 `./install.sh`：
+1. 解压 `BiliYTPlayer-v4.0.0-linux-x86_64.tar.gz` 并运行 `./install.sh`：
    - 安装到 `${XDG_DATA_HOME:-~/.local/share}/BiliYTPlayer/`（保持 exe、`biliyt-cli`、`bili-ipc.lua`、`config/` 同级）；
    - 在 `~/.local/bin/` 创建符号链接；
    - 写入 `${XDG_DATA_HOME:-~/.local/share}/applications/biliytplayer.desktop` 并尝试调用 `BiliYTPlayer --register-protocol`（缺少 `xdg-mime` 时只提示不中断安装）。
@@ -101,7 +101,7 @@ Rust 版与 Python 版读取同一路径、同一格式的 `.env`（含 `SESSDAT
 ## 6. 已知差异与未验证项
 
 ### 已知差异
-- **版本号**：Rust 重构版当前为 `0.1.0`，尚未与 Python 版编号合并。
+- **版本号**：Rust 重构版定为 `4.0.0`（即 4.0），正式接替 Python 版 v3.2.4 的编号；`legacy/version.py` 仍记 `3.2.3`，没有回改。窗口标题、CLI `--version` 与发布包名都显示三段式 `4.0.0`，沿用 Python 版惯例。
 - **MD 媒体页修复仅在 Rust 版**：B 站 `pgc/review/user?media_id=` 当前已不再返回 `episodes`，Rust 版（T14）会在无 `episodes` 时按 `result.media.season_id` 兜底查询 season 接口播放第一集；`legacy/` Python 版未同步修改。另外，MD 兜底播放目前仍不拉取该 season 的全集切集列表（仅播第一集）。
 - **配置结构变化**：Rust 版改为分层配置目录 `config/`（`mpv-common.conf` + `mpv-windows.conf` / `mpv-linux.conf`），运行时合并输出到缓存目录后以 `--config-dir` 传给 `mpv`，不再依赖 `mpv-portable/portable_config/mpv.conf`。
 - **附带无头 CLI**：发布包新增 `biliyt-cli`（`play` / `login` / `probe-device` / `check-deps`）。
@@ -119,5 +119,5 @@ Rust 版与 Python 版读取同一路径、同一格式的 `.env`（含 `SESSDAT
 - [ ] 浏览器内点击油猴 ▶ 按钮（冷启动与热唤起各一次）
 - [ ] 退出重开后的剪贴板监听恢复（GUI 交互态）
 - [ ] YouTube 4K 直链真机播放与 403 限流回退（需干净节点）
-- [ ] Windows 发布包 `BiliYTPlayer-v0.1.0-win64.zip` 实机打包与解压后 `Ctrl+←/→` 切集复验
+- [ ] Windows 发布包 `BiliYTPlayer-v4.0.0-win64.zip` 实机打包与解压后 `Ctrl+←/→` 切集复验
 - [ ] <!-- 预留：Muse 验收状态补写位置 -->

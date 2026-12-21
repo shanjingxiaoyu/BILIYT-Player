@@ -1,6 +1,6 @@
 # BiliYTPlayer (Rust 重构版)
 
-> 版本：`0.1.0`（以 [`Cargo.toml`](Cargo.toml) `[workspace.package]` 为唯一来源）
+> 版本：`4.0.0`（4.0，接替 Python 版 v3.2.4；以 [`Cargo.toml`](Cargo.toml) `[workspace.package]` 为唯一来源）
 
 这是 BiliYTPlayer 的 Rust 重构工作区，负责「解析 B 站 / YouTube 链接与选流 → 拉起并控制本地 `mpv` 播放」，解码、渲染、HDR 色调映射与音频输出仍全部交给 `mpv`。
 
@@ -115,8 +115,8 @@ CARGO_OFFLINE=1 JOBS=4 ./rust/scripts/package-linux.sh
 解压后用户级安装 / 卸载（幂等，不自动 `sudo apt`）：
 
 ```bash
-tar -xzf BiliYTPlayer-v0.1.0-linux-x86_64.tar.gz
-cd BiliYTPlayer-v0.1.0-linux-x86_64
+tar -xzf BiliYTPlayer-v4.0.0-linux-x86_64.tar.gz
+cd BiliYTPlayer-v4.0.0-linux-x86_64
 ./install.sh
 
 # 卸载（删除安装目录、符号链接与 .desktop 并注销 biliyt://，绝不动 .env）
