@@ -2,7 +2,7 @@
 // @name         ⚡ BiliYTPlayer 一键 MPV 播放
 // @name:zh-CN   ⚡ BiliYTPlayer 一键 MPV 播放
 // @namespace    https://github.com/shanjingxiaoyu/BILIYT-Player
-// @version      1.1.2
+// @version      1.1.3
 // @updateURL    https://cdn.jsdelivr.net/gh/shanjingxiaoyu/BILIYT-Player@main/extras/biliyt-link/biliyt_launcher.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/shanjingxiaoyu/BILIYT-Player@main/extras/biliyt-link/biliyt_launcher.user.js
 // @description  在 B 站 / YouTube 视频页注入可拖动的悬浮按钮：一键复制当前链接并唤起本地 BiliYTPlayer 播放（biliyt:// 协议）。
@@ -250,8 +250,11 @@
   }
 
   // ---------- 唤起本地软件（自定义协议，同步 <a> 保留用户点击手势） ----------
-  function triggerProtocol(url) {
-    const protoUrl = PROTOCOL + '://open?url=' + encodeURIComponent(url);
+  function triggerProtocol(url, pagePaused) {
+    let protoUrl = PROTOCOL + '://open?url=' + encodeURIComponent(url);
+    if (pagePaused) {
+      protoUrl += '&paused=1';
+    }
     // 用临时 <a> 同步触发自定义协议，避免新版 Edge/Chrome 静默拦截异步隐藏 iframe 外链
     const a = document.createElement('a');
     a.href = protoUrl;
@@ -261,11 +264,33 @@
     setTimeout(() => { a.remove(); }, 1000);
   }
 
-  // ---------- 同步唤起 + 并行复制兜底 ----------
+  // ---------- 同步暂停页面视频（兜底不依赖浏览器 MPRIS 上报） ----------
+  function pausePageVideos() {
+    let pausedAny = false;
+    try {
+      const videos = document.querySelectorAll('video');
+      for (let i = 0; i < videos.length; i++) {
+        try {
+          const v = videos[i];
+          if (!v.paused && !v.ended && typeof v.pause === 'function') {
+            v.pause();
+            if (v.paused === true) {
+              pausedAny = true;
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+    } catch (e) { /* ignore */ }
+    return pausedAny;
+  }
+
+  // ---------- 同步暂停与唤起 + 并行复制兜底 ----------
   function launch() {
     const url = location.href;
+    // 先同步暂停页面上所有正在播的 video 元素，不推到异步，避免丢失 user activation
+    const pagePaused = pausePageVideos();
     // 必须在点击同步栈内先触发协议，避免 Promise 异步回调丢失 user activation
-    triggerProtocol(url);
+    triggerProtocol(url, pagePaused);
     copyText(url).then((ok) => {
       showToast(ok ? '已唤起播放器 ✓（链接已复制）' : '正在唤起播放器…', true);
     });
