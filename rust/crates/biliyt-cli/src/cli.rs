@@ -98,6 +98,7 @@ pub fn help_text() -> String {
   BILIYT_ENV_PATH       .env 登录态文件路径
   BILIYT_IPC_PATH       mpv IPC socket / 命名管道地址
   BILIYT_LUA_SCRIPT     bili-ipc.lua 脚本路径
+  BILIYT_MPRIS_PATH     Linux: mpv-mpris 的 mpris.so 路径（可选，媒体键用）
   BILIYT_API_BASE       B 站 API 基础地址（测试 mock 用）
   BILIYT_PASSPORT_BASE  B 站扫码 API 基础地址（测试 mock 用）
   BILIYT_PROXY          显式覆盖代理 URL

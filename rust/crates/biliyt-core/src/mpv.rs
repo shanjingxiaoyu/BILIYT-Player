@@ -96,6 +96,10 @@ pub struct MpvLaunch {
     pub log_file: Option<String>,
     /// bili-ipc.lua 路径；组装层确认文件存在才填，缺失则切集键静默失效。
     pub lua_script: Option<String>,
+    /// 额外显式加载的 mpv 脚本/插件（目前只有 Linux 的 mpv-mpris `mpris.so`）。
+    /// 必须显式传 `--script=`：本程序带 `--config-dir`，mpv 因此忽略
+    /// `/etc/mpv/scripts/` 里的发行版软链，光装包不会自动生效。
+    pub extra_scripts: Vec<String>,
     pub mode: MpvMode,
 }
 
@@ -114,6 +118,17 @@ impl MpvLaunch {
         }
         if let Some(lua) = self.lua_script.as_deref().filter(|s| !s.is_empty()) {
             cmd.push(format!("--script={lua}"));
+        }
+        for script in &self.extra_scripts {
+            // 空串和重复项都跳过：mpv 把同一个 C 插件加载两遍会抢同一个
+            // D-Bus 名字，后一份只会报错。
+            if script.is_empty() || self.lua_script.as_deref() == Some(script.as_str()) {
+                continue;
+            }
+            let arg = format!("--script={script}");
+            if !cmd.contains(&arg) {
+                cmd.push(arg);
+            }
         }
 
         match &self.mode {
@@ -411,6 +426,7 @@ mod tests {
             ipc: IPC_PIPE.into(),
             log_file: None,
             lua_script: None,
+            extra_scripts: Vec::new(),
             mode,
         }
     }
@@ -434,6 +450,30 @@ mod tests {
         assert!(!cmd
             .iter()
             .any(|a| a.contains("cookies-file") || a.contains("log-file")));
+    }
+
+    #[test]
+    fn extra_scripts_are_explicit_and_deduplicated() {
+        let mut l = base(MpvMode::default());
+        l.lua_script = Some("bili-ipc.lua".into());
+        // 重复的 mpris、空串、和 lua 撞车的都只该出现一次/不出现
+        l.extra_scripts = vec![
+            "/usr/lib/mpv-mpris/mpris.so".into(),
+            "/usr/lib/mpv-mpris/mpris.so".into(),
+            String::new(),
+            "bili-ipc.lua".into(),
+        ];
+        let cmd = l.build_cmd();
+        assert_eq!(
+            cmd.iter()
+                .filter(|a| *a == "--script=/usr/lib/mpv-mpris/mpris.so")
+                .count(),
+            1
+        );
+        assert_eq!(cmd.iter().filter(|a| a.starts_with("--script=")).count(), 2);
+        // 没装插件时命令行和以前一模一样（Windows 走的就是这条）
+        let plain = base(MpvMode::default());
+        assert!(!plain.build_cmd().iter().any(|a| a.starts_with("--script=")));
     }
 
     #[test]
@@ -579,7 +619,14 @@ mod tests {
             "Failed sessdata=lower_secret,other=1",
         ];
         let rep = format_early_exit_report(&lines, 2, 3.0).unwrap();
-        for forbidden in ["TOP_SECRET", "XYZ", "ABC", "FAKE%2CSECRET%2C1", "lower_secret", "123,456"] {
+        for forbidden in [
+            "TOP_SECRET",
+            "XYZ",
+            "ABC",
+            "FAKE%2CSECRET%2C1",
+            "lower_secret",
+            "123,456",
+        ] {
             assert!(
                 !rep.summary.contains(forbidden),
                 "summary leaked {forbidden}: {}",
@@ -591,7 +638,9 @@ mod tests {
                 rep.err_lines
             );
         }
-        assert!(rep.summary.contains("https://xy123.bilivideo.com/upgcxcode/video.m4s?<redacted>"));
+        assert!(rep
+            .summary
+            .contains("https://xy123.bilivideo.com/upgcxcode/video.m4s?<redacted>"));
         assert!(rep.summary.contains("SESSDATA=<redacted>; buvid3=OK"));
         assert!(rep.summary.contains("sessdata=<redacted>,other=1"));
 
@@ -599,7 +648,9 @@ mod tests {
         let tail_only = ["opening https://cdn.example/v?upsig=TAIL_SECRET,1&e=2"];
         let rep_tail = format_early_exit_report(&tail_only, 1, 2.0).unwrap();
         assert!(!rep_tail.summary.contains("TAIL_SECRET"));
-        assert!(rep_tail.summary.contains("https://cdn.example/v?<redacted>"));
+        assert!(rep_tail
+            .summary
+            .contains("https://cdn.example/v?<redacted>"));
     }
 
     #[test]

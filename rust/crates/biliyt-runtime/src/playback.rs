@@ -51,6 +51,27 @@ use crate::proxy::{can_connect_tcp, resolve_playback_proxy};
 
 const ANDROID_CLIENT_ARGS: [&str; 2] = ["--extractor-args", "youtube:player_client=android"];
 
+/// Linux 上把系统装的 `mpv-mpris` 插件显式挂到这次 mpv 启动上，好让媒体键、
+/// GNOME/KDE 的媒体控件和 `playerctl` 能控它。
+///
+/// 非 Linux 是空操作，Windows 的命令行一个字不变。没装插件也什么都不做，
+/// 不记日志——它是可选增强，每次起播刷一句「没装」纯属噪音，安装提示放在
+/// `install.sh` 和 README 里。暂停浏览器的那条线不用担心会暂停到自己：
+/// `is_browser_mpris_name` 只认浏览器名字，`org.mpris.MediaPlayer2.mpv`
+/// 明确被排除（`linux_backend.rs` 有单测钉着），而且暂停发生在 spawn 之前。
+#[cfg(target_os = "linux")]
+fn attach_mpris_plugin(launch: &mut MpvLaunch) {
+    if let Some(path) = biliyt_platform::linux::discover_mpris_plugin() {
+        let path = path.to_string_lossy().into_owned();
+        if !launch.extra_scripts.contains(&path) {
+            launch.extra_scripts.push(path);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_mpris_plugin(_launch: &mut MpvLaunch) {}
+
 /// 可注入的环境变量读取函数类型（供测试隔离宿主环境）。
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -849,6 +870,7 @@ impl PlaybackSession {
             ipc,
             log_file: None,
             lua_script,
+            extra_scripts: Vec::new(),
             mode: MpvMode::BiliDirect {
                 sessdata: sd,
                 audio_url: picked.audio_url,
@@ -927,6 +949,7 @@ impl PlaybackSession {
             ipc: ipc.clone(),
             log_file: None,
             lua_script: lua_script.clone(),
+            extra_scripts: Vec::new(),
             mode: MpvMode::YoutubeYtdl {
                 ytdlp_path: ytdlp_exe.to_string_lossy().into_owned(),
                 ytdl_format: ytdl_fmt.clone(),
@@ -1067,6 +1090,7 @@ impl PlaybackSession {
             ipc,
             log_file: None,
             lua_script,
+            extra_scripts: Vec::new(),
             mode: MpvMode::YoutubeDirect {
                 http_proxy: mpv_proxy,
                 http_headers: picked.http_headers,
@@ -1098,10 +1122,11 @@ impl PlaybackSession {
     fn launch_mpv_with_episodes(
         &mut self,
         mpv_exe: &Path,
-        launch: MpvLaunch,
+        mut launch: MpvLaunch,
         pending_episodes: Option<PendingEpisodes>,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
+        attach_mpris_plugin(&mut launch);
         match self.config.launch_mode {
             LaunchMode::Blocking => self.launch_mpv_blocking(launch, pending_episodes, sink),
             LaunchMode::NonBlocking => {

@@ -69,7 +69,10 @@ awk 'BEGIN {{ printf "{{\"id\":\"dQw4w9WgXcQ\",\"pad\":\""; for(i=0;i<150000;i++
         );
 
         let runner = YtdlpRunner::new(&script);
-        assert_eq!(discover_ytdlp_executable(Some(&script)).as_deref(), Some(script.as_path()));
+        assert_eq!(
+            discover_ytdlp_executable(Some(&script)).as_deref(),
+            Some(script.as_path())
+        );
 
         let json = runner
             .fetch_json(
@@ -250,6 +253,7 @@ exit 0
             ipc: "/tmp/mpv.sock".into(),
             log_file: None,
             lua_script: None,
+            extra_scripts: Vec::new(),
             mode: MpvMode::BiliDirect {
                 sessdata: "FAKE_SESSDATA_NO_LOG".into(),
                 audio_url: None,
@@ -266,7 +270,9 @@ exit 0
         let exit_dev = MpvProcess::spawn(&launch_dev).unwrap().wait().unwrap();
         assert_eq!(exit_dev.exit_code, 0);
         let recorded_dev = fs::read_to_string(&args_log).unwrap();
-        assert!(recorded_dev.lines().any(|l| l == "--log-file=/tmp/dev-mpv.log"));
+        assert!(recorded_dev
+            .lines()
+            .any(|l| l == "--log-file=/tmp/dev-mpv.log"));
 
         // Direct raw command containing --log-file must still be rejected
         let raw_err = MpvProcess::spawn_raw_cmd(&[
@@ -295,7 +301,14 @@ exit 0
         let sibling = exe_dir.join("yt-dlp");
         let home_yt = home_bin.join("yt-dlp");
         let path_yt = path_dir.join("yt-dlp");
-        for f in [&explicit_ok, &env_ok, &portable, &sibling, &home_yt, &path_yt] {
+        for f in [
+            &explicit_ok,
+            &env_ok,
+            &portable,
+            &sibling,
+            &home_yt,
+            &path_yt,
+        ] {
             fs::write(f, "#!/bin/sh\n").unwrap();
         }
         let path_var = path_dir.as_os_str();
@@ -325,11 +338,23 @@ exit 0
         );
         // 优先级：explicit > env > mpv-portable > sibling > ~/.local/bin > PATH
         assert_eq!(
-            discover_ytdlp_in(Some(&explicit_ok), Some(&env_ok), Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            discover_ytdlp_in(
+                Some(&explicit_ok),
+                Some(&env_ok),
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_var)
+            ),
             Some(explicit_ok)
         );
         assert_eq!(
-            discover_ytdlp_in(None, Some(&env_ok), Some(&exe_dir), Some(&home_dir), Some(path_var)),
+            discover_ytdlp_in(
+                None,
+                Some(&env_ok),
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_var)
+            ),
             Some(env_ok)
         );
         assert_eq!(
@@ -855,6 +880,7 @@ fn main() {
             ipc: r"\\.\pipe\bili-mpv-ipc-test".into(),
             log_file: None,
             lua_script: None,
+            extra_scripts: Vec::new(),
             mode: MpvMode::BiliDirect {
                 sessdata: "FAKE_SESSDATA_NO_LOG".into(),
                 audio_url: None,

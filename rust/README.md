@@ -160,6 +160,7 @@ cd BiliYTPlayer-v0.1.0-linux-x86_64
 
 - **`mpv`**：显式 `--mpv` → `BILIYT_MPV_PATH` → exe 同级 `mpv-portable/mpv(.exe)` → `PATH`
 - **`yt-dlp`**：显式 `--ytdlp` → `BILIYT_YTDLP_PATH` → exe 同级 `mpv-portable/yt-dlp(.exe)` → exe 同级 `yt-dlp(.exe)` → Unix `~/.local/bin/yt-dlp` → `PATH`
+- **`mpv-mpris`（Linux 可选）**：想让键盘媒体键、GNOME/KDE 媒体控件和 `playerctl` 控本程序拉起的 mpv，就 `sudo apt install mpv-mpris`。程序每次起播会按常见发行版路径探测 `mpris.so` 并显式 `--script=` 加载——这一步省不掉，因为本程序带 `--config-dir`，mpv 不会去看 `/etc/mpv/scripts/` 里的软链。没装就安静跳过，播放不受影响；`BILIYT_MPRIS_PATH` 可指到别处（指到不存在的路径等于关掉）。
 
 ### 4. 登录态 `.env`
 
@@ -185,6 +186,7 @@ cd BiliYTPlayer-v0.1.0-linux-x86_64
 | `BILIYT_ENV_PATH` | 指定 `.env` 登录态文件路径 |
 | `BILIYT_IPC_PATH` | 指定 mpv IPC socket / 命名管道地址 |
 | `BILIYT_LUA_SCRIPT` | 指定 `bili-ipc.lua` 脚本路径 |
+| `BILIYT_MPRIS_PATH` | Linux：指定 `mpv-mpris` 的 `mpris.so` 路径（设置后严格校验存在性，指到不存在的路径即关闭 MPRIS；不设则按常见发行版路径探测） |
 | `BILIYT_API_BASE` | 覆盖 B 站 API 基础地址（**仅限 loopback**，测试 mock 用） |
 | `BILIYT_PASSPORT_BASE` | 覆盖 B 站扫码 API 基础地址（**仅限 loopback**，测试 mock 用） |
 | `BILIYT_PROXY` | 显式覆盖代理 URL（优先于 `HTTPS_PROXY` 与系统代理） |

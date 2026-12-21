@@ -103,6 +103,24 @@ check_system_deps() {
         echo "    sudo apt install nodejs"
     fi
 
+    # 可选：mpv-mpris 让键盘媒体键 / 桌面媒体控件能控本程序拉起的 mpv。
+    # 程序会自己探测并显式 --script= 加载（带 --config-dir 时 mpv 不看
+    # /etc/mpv/scripts 软链），所以装上就生效；没装也不影响播放。
+    local mpris_found=""
+    for cand in /usr/lib/mpv-mpris/mpris.so /usr/lib64/mpv-mpris/mpris.so \
+                /usr/lib64/mpv/mpris.so /usr/lib/mpv/mpris.so \
+                /usr/lib/x86_64-linux-gnu/mpv-mpris/mpris.so \
+                /usr/lib/x86_64-linux-gnu/mpv/mpris.so \
+                /usr/local/lib/mpv-mpris/mpris.so /etc/mpv/scripts/mpris.so; do
+        if [[ -f "$cand" ]]; then mpris_found="$cand"; break; fi
+    done
+    if [[ -n "$mpris_found" ]]; then
+        echo "[OK] mpv-mpris: $mpris_found（媒体键可用）"
+    else
+        echo "[*] 可选：未检测到 mpv-mpris，键盘媒体键将控不了本程序拉起的 mpv（播放不受影响）。"
+        echo "    想用媒体键就装：sudo apt install mpv-mpris"
+    fi
+
     if ! command -v xdg-mime >/dev/null 2>&1; then
         echo "[*] 提示：未检测到 xdg-mime，biliyt:// 浏览器协议关联将仅写入 .desktop 文件。"
         echo "    需要协议关联时请安装：sudo apt install xdg-utils"

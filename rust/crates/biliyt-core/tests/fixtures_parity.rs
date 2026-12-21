@@ -781,6 +781,7 @@ fn fixture_common_launch_bili() {
             ipc: IPC_PIPE.to_string(),
             log_file: enable_log.then(|| "logs/mpv.log".to_string()),
             lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
+            extra_scripts: Vec::new(),
             mode: MpvMode::BiliDirect {
                 sessdata: as_str_opt(&inp["sessdata"]).unwrap_or_default(),
                 audio_url: as_str_opt(&inp["audio_url"]),
@@ -1236,6 +1237,7 @@ fn fixture_yt_launch_and_early_exit() {
             ipc: IPC_PIPE.to_string(),
             log_file: enable_log.then(|| "logs/mpv.log".to_string()),
             lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
+            extra_scripts: Vec::new(),
             mode: MpvMode::YoutubeDirect {
                 http_proxy: as_str_opt(&inp["http_proxy"]),
                 http_headers: headers,
@@ -1294,6 +1296,7 @@ fn fixture_yt_launch_and_early_exit() {
             ipc: IPC_PIPE.to_string(),
             log_file: enable_log.then(|| "logs/mpv.log".to_string()),
             lua_script: lua_exists.then(|| "bili-ipc.lua".to_string()),
+            extra_scripts: Vec::new(),
             mode: MpvMode::YoutubeYtdl {
                 ytdlp_path: "mpv-portable/yt-dlp.exe".to_string(),
                 ytdl_format: inp["ytdl_format"].as_str().unwrap().to_string(),
