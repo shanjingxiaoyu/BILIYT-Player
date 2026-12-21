@@ -39,8 +39,121 @@ pub const MENU_LABEL_PLAY_CLIPBOARD: &str = "从剪贴板播放";
 pub const MENU_LABEL_RELOGIN: &str = "重新登录";
 pub const MENU_LABEL_QUIT: &str = "退出";
 
+/// Wayland 下「隐藏」其实只是最小化，菜单就别许诺隐藏。
+pub const MENU_LABEL_HIDE_WAYLAND: &str = "最小化窗口";
+
 /// 托盘状态日志文案。
 pub const MSG_TRAY_MOUNTED: &str = "[+] 系统托盘已挂载，关闭窗口会最小化到托盘。";
+pub const MSG_TRAY_MOUNTED_WAYLAND: &str =
+    "[+] 系统托盘已挂载；Wayland 下关闭窗口会最小化，请从 dash 或活动视图恢复。";
+pub const MSG_HIDE_TO_TRAY: &str = "[*] 已最小化到系统托盘，可从托盘图标恢复或右键退出。";
+pub const MSG_MINIMIZED_TO_TRAY: &str = "[*] 窗口已最小化到系统托盘。";
+/// Wayland 下唯一诚实的说法。2026-12-21 隔离 GNOME Shell 50 实测：winit 的
+/// `set_visible` 在 Wayland 是空函数，最小化是让窗口离开桌面的唯一办法，
+/// 而恢复权在合成器手里——托盘「显示窗口」和左键点图标都唤不回来，
+/// 从 dash 或活动视图点回来这条路是通的。
+pub const MSG_HIDE_WAYLAND: &str =
+    "[*] 窗口已最小化。Wayland 下应用无法自己恢复窗口，请从 dash 或活动视图点回来；托盘右键可退出。";
+pub const MSG_TRAY_LOST_RESTORED: &str = "[*] 托盘已断开，已自动恢复主窗口显示。";
+pub const MSG_TRAY_LOST_WAYLAND: &str =
+    "[*] 托盘已断开；Wayland 下应用无法自己恢复窗口，窗口仍最小化，请从 dash 或活动视图点回来。";
+
+/// 当前进程是不是跑在 Wayland 会话里（进程内只判一次）。
+///
+/// Linux 直接复用剪贴板后端那套判定（`detect_display_session`：
+/// `WAYLAND_DISPLAY` 非空就走 Wayland，即使 `DISPLAY` 同时存在），
+/// 不另造一套环境变量猜测，免得剪贴板说 Wayland、托盘说 X11。
+/// 非 Linux 恒为 `false`，Windows 的文案和菜单一个字不变。
+pub fn is_wayland_session() -> bool {
+    static WAYLAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WAYLAND.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use biliyt_platform::linux::{detect_display_session, DisplaySession};
+            let wl = std::env::var("WAYLAND_DISPLAY").ok();
+            let x11 = std::env::var("DISPLAY").ok();
+            matches!(
+                detect_display_session(wl.as_deref(), x11.as_deref()),
+                DisplaySession::Wayland { .. }
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
+}
+
+/// 托盘挂载成功时说什么。
+pub fn tray_mounted_message(wayland: bool) -> &'static str {
+    if wayland {
+        MSG_TRAY_MOUNTED_WAYLAND
+    } else {
+        MSG_TRAY_MOUNTED
+    }
+}
+
+/// 关窗拦截或托盘里点隐藏之后说什么。
+pub fn hide_window_message(wayland: bool) -> &'static str {
+    if wayland {
+        MSG_HIDE_WAYLAND
+    } else {
+        MSG_HIDE_TO_TRAY
+    }
+}
+
+/// 用户自己最小化、被收进托盘之后说什么。
+/// Wayland 上 winit 基本不报最小化，这条多半走不到，但走到也不能撒谎。
+pub fn minimize_window_message(wayland: bool) -> &'static str {
+    if wayland {
+        MSG_HIDE_WAYLAND
+    } else {
+        MSG_MINIMIZED_TO_TRAY
+    }
+}
+
+/// 托盘断开、窗口还藏着时说什么。
+pub fn tray_lost_restore_message(wayland: bool) -> &'static str {
+    if wayland {
+        MSG_TRAY_LOST_WAYLAND
+    } else {
+        MSG_TRAY_LOST_RESTORED
+    }
+}
+
+/// Linux 托盘菜单的形状：`Some(菜单 ID)` 是项，`None` 是分隔线。
+///
+/// Wayland 下直接不放「显示窗口」——ksni 的菜单每次都是按 `self` 现生成的，
+/// 所以这不是静态菜单的限制，没必要留个点了没反应的死项，也没必要灰着
+/// 让用户猜为什么。真正能恢复窗口的办法（dash / 活动视图）写在关窗日志里。
+pub fn linux_tray_menu_ids(wayland: bool) -> Vec<Option<&'static str>> {
+    let mut ids = Vec::new();
+    if !wayland {
+        ids.push(Some(MENU_ID_SHOW));
+    }
+    ids.extend([
+        Some(MENU_ID_HIDE),
+        None,
+        Some(MENU_ID_PLAY_CLIPBOARD),
+        Some(MENU_ID_RELOGIN),
+        None,
+        Some(MENU_ID_QUIT),
+    ]);
+    ids
+}
+
+/// 菜单 ID 在当前会话下该显示什么字。
+pub fn tray_menu_label(id: &str, wayland: bool) -> Option<&'static str> {
+    match id {
+        MENU_ID_SHOW => Some(MENU_LABEL_SHOW),
+        MENU_ID_HIDE if wayland => Some(MENU_LABEL_HIDE_WAYLAND),
+        MENU_ID_HIDE => Some(MENU_LABEL_HIDE),
+        MENU_ID_PLAY_CLIPBOARD => Some(MENU_LABEL_PLAY_CLIPBOARD),
+        MENU_ID_RELOGIN => Some(MENU_LABEL_RELOGIN),
+        MENU_ID_QUIT => Some(MENU_LABEL_QUIT),
+        _ => None,
+    }
+}
 pub const MSG_TRAY_UNAVAILABLE: &str = "[*] 未探测到系统托盘区，关闭窗口将直接退出。";
 pub const MSG_TRAY_LOST: &str = "[*] 系统托盘区已断开，关闭窗口将直接退出。";
 pub const MSG_TRAY_DISABLED_BY_ENV: &str =
@@ -378,7 +491,9 @@ fn platform_start(
         linux_impl::build_ksni_icon(ICON_SIZE_64),
     ];
 
+    let wayland = is_wayland_session();
     let tray = linux_impl::BiliYtTray {
+        wayland,
         tx,
         wake: Arc::clone(&wake),
         status_tx: status_tx.clone(),
@@ -391,7 +506,7 @@ fn platform_start(
         Ok(handle) => {
             if !saw_offline.load(Ordering::Acquire) {
                 active.store(true, Ordering::Release);
-                let _ = status_tx.send(MSG_TRAY_MOUNTED.to_string());
+                let _ = status_tx.send(tray_mounted_message(wayland).to_string());
                 wake();
             }
             TrayHandle {
@@ -429,6 +544,7 @@ mod linux_impl {
     }
 
     pub(super) struct BiliYtTray {
+        pub wayland: bool,
         pub tx: Sender<TrayCommand>,
         pub wake: WakeFn,
         pub status_tx: Sender<String>,
@@ -465,47 +581,34 @@ mod linux_impl {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.send_cmd(TrayCommand::ShowWindow);
+            // Wayland 下左键点图标唤不回最小化的窗口（实测），发了命令
+            // 反而会把 MinimizeTracker 的隐藏标记清掉。不如什么都不做。
+            if !self.wayland {
+                self.send_cmd(TrayCommand::ShowWindow);
+            }
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![
-                MenuItem::Standard(StandardItem {
-                    label: MENU_LABEL_SHOW.to_string(),
-                    activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::ShowWindow)),
-                    ..Default::default()
-                }),
-                MenuItem::Standard(StandardItem {
-                    label: MENU_LABEL_HIDE.to_string(),
-                    activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::HideWindow)),
-                    ..Default::default()
-                }),
-                MenuItem::Separator,
-                MenuItem::Standard(StandardItem {
-                    label: MENU_LABEL_PLAY_CLIPBOARD.to_string(),
-                    activate: Box::new(|this: &mut Self| {
-                        this.send_cmd(TrayCommand::PlayFromClipboard);
-                    }),
-                    ..Default::default()
-                }),
-                MenuItem::Standard(StandardItem {
-                    label: MENU_LABEL_RELOGIN.to_string(),
-                    activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::Relogin)),
-                    ..Default::default()
-                }),
-                MenuItem::Separator,
-                MenuItem::Standard(StandardItem {
-                    label: MENU_LABEL_QUIT.to_string(),
-                    activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::Quit)),
-                    ..Default::default()
-                }),
-            ]
+            linux_tray_menu_ids(self.wayland)
+                .into_iter()
+                .filter_map(|id| match id {
+                    None => Some(MenuItem::Separator),
+                    Some(id) => {
+                        let label = tray_menu_label(id, self.wayland)?;
+                        let cmd = menu_id_to_command(id)?;
+                        Some(MenuItem::Standard(StandardItem {
+                            label: label.to_string(),
+                            activate: Box::new(move |this: &mut Self| this.send_cmd(cmd)),
+                            ..Default::default()
+                        }))
+                    }
+                })
+                .collect()
         }
-
         fn watcher_online(&self) {
             let was_active = self.active.swap(true, Ordering::AcqRel);
             if !was_active {
-                self.send_status(MSG_TRAY_MOUNTED);
+                self.send_status(tray_mounted_message(self.wayland));
             }
         }
 
@@ -773,6 +876,67 @@ mod tests {
         tracker.mark_restoring();
         tracker.mark_hidden();
         assert!(!tracker.observe(Some(true), true, false));
+    }
+
+    #[test]
+    fn wayland_copy_never_promises_tray_restore() {
+        // 2026-12-21 隔离 GNOME 50 实测出来的事实，钉死免得以后又写回去：
+        // Wayland 下托盘唤不回窗口，只有 dash / 活动视图能。
+        for msg in [
+            hide_window_message(true),
+            minimize_window_message(true),
+            tray_mounted_message(true),
+            tray_lost_restore_message(true),
+        ] {
+            assert!(!msg.contains("从托盘图标恢复"), "{msg}");
+            assert!(!msg.contains("最小化到系统托盘"), "{msg}");
+            assert!(!msg.contains("已自动恢复"), "{msg}");
+            assert!(msg.contains("dash"), "{msg}");
+            assert!(msg.contains("活动视图"), "{msg}");
+        }
+        assert!(hide_window_message(true).contains("托盘右键可退出"));
+
+        // X11 / Windows 保持原文案，一个字不动
+        assert_eq!(
+            hide_window_message(false),
+            "[*] 已最小化到系统托盘，可从托盘图标恢复或右键退出。"
+        );
+        assert_eq!(
+            minimize_window_message(false),
+            "[*] 窗口已最小化到系统托盘。"
+        );
+        assert_eq!(
+            tray_mounted_message(false),
+            "[+] 系统托盘已挂载，关闭窗口会最小化到托盘。"
+        );
+        assert_eq!(
+            tray_lost_restore_message(false),
+            "[*] 托盘已断开，已自动恢复主窗口显示。"
+        );
+    }
+
+    #[test]
+    fn wayland_menu_drops_the_dead_show_item() {
+        let wayland = linux_tray_menu_ids(true);
+        assert!(!wayland.contains(&Some(MENU_ID_SHOW)));
+        assert_eq!(wayland.iter().filter(|id| id.is_some()).count(), 4);
+        // 退出必须还在——它是 Wayland 下托盘最有用的那一项
+        assert_eq!(wayland.last().copied(), Some(Some(MENU_ID_QUIT)));
+        assert_eq!(tray_menu_label(MENU_ID_HIDE, true), Some("最小化窗口"));
+
+        let x11 = linux_tray_menu_ids(false);
+        assert_eq!(x11.first().copied(), Some(Some(MENU_ID_SHOW)));
+        assert_eq!(x11.iter().filter(|id| id.is_some()).count(), 5);
+        assert_eq!(tray_menu_label(MENU_ID_HIDE, false), Some("隐藏到托盘"));
+        assert_eq!(tray_menu_label("unknown", true), None);
+
+        // 菜单里出现的每一项都得有文案和命令，不然 ksni 那边会静默少一项
+        for w in [true, false] {
+            for id in linux_tray_menu_ids(w).into_iter().flatten() {
+                assert!(tray_menu_label(id, w).is_some(), "{id}");
+                assert!(menu_id_to_command(id).is_some(), "{id}");
+            }
+        }
     }
 
     #[test]

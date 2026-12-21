@@ -30,7 +30,9 @@ use crate::platform_bundle::{ClipboardStartResult, PlatformBundle};
 use crate::qr_dialog::{show_qr_modal, QrAction, QrDialogState, QrLoginMode, QrTimings};
 use crate::state::{current_local_hms_hm, format_clipboard_unsupported, AppState, MonitorStatus};
 use crate::tray::{
-    decide_close_action, should_restore_on_tray_lost, CloseDecision, MinimizeTracker, TrayHandle,
+    decide_close_action, hide_window_message, is_wayland_session, minimize_window_message,
+    should_restore_on_tray_lost, tray_lost_restore_message, CloseDecision, MinimizeTracker,
+    TrayHandle,
 };
 use crate::tray_hook::{TrayCommand, TrayHook};
 use crate::version;
@@ -620,6 +622,16 @@ impl BiliYtApp {
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.minimize_tracker.mark_hidden();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // Wayland has no client-side hide: winit set_visible is a no-op there
+        // (verified in an isolated GNOME Shell 50 session, 2026-12-21: the
+        // close button logged "minimized to tray" while the window stayed on
+        // screen). Minimizing is the only way to get the window off screen.
+        // X11/Windows already unmapped it above, so this is harmless there.
+        // Restore is compositor-owned on Wayland: winit cannot unminimize
+        // or focus a window there, so the tray show item cannot bring it
+        // back. The user restores it from the dash or overview, where a
+        // minimized window still appears (verified in the same session).
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         if let Some(tray) = self.tray_hook.as_ref() {
             tray.set_visible(false);
         }
@@ -703,7 +715,12 @@ impl BiliYtApp {
         for cmd in tray_cmds {
             match cmd {
                 TrayCommand::ShowWindow => self.show_main_window(ctx),
-                TrayCommand::HideWindow => self.hide_to_tray(ctx),
+                TrayCommand::HideWindow => {
+                    self.hide_to_tray(ctx);
+                    // 以前托盘点隐藏不记日志，用户看不出发生了什么，
+                    // 更不知道 Wayland 下该去哪儿把窗口找回来。
+                    self.log_msg(hide_window_message(is_wayland_session()));
+                }
                 TrayCommand::PlayFromClipboard => self.trigger_manual_clipboard_play(),
                 TrayCommand::Relogin => {
                     self.show_main_window(ctx);
@@ -802,7 +819,7 @@ impl eframe::App for BiliYtApp {
             exiting,
         ) {
             self.show_main_window(ctx);
-            self.log_msg("[*] 托盘已断开，已自动恢复主窗口显示。");
+            self.log_msg(tray_lost_restore_message(is_wayland_session()));
         }
         self.prev_tray_active = tray_active;
         if ctx.input(|i| i.viewport().close_requested())
@@ -810,7 +827,7 @@ impl eframe::App for BiliYtApp {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
-            self.log_msg("[*] 已最小化到系统托盘，可从托盘图标恢复或右键退出。");
+            self.log_msg(hide_window_message(is_wayland_session()));
         }
         let minimized = ctx.input(|i| i.viewport().minimized);
         if self
@@ -819,7 +836,7 @@ impl eframe::App for BiliYtApp {
         {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             self.hide_to_tray(ctx);
-            self.log_msg("[*] 窗口已最小化到系统托盘。");
+            self.log_msg(minimize_window_message(is_wayland_session()));
         }
 
         // 窗口内粘贴（Ctrl+V -> egui::Event::Paste）：GNOME Wayland 无后台剪贴板时的主手动入口
