@@ -10,7 +10,7 @@
 //! - **严禁触碰剪贴板**。
 
 use std::fs::{self, OpenOptions, TryLockError};
-use std::io::{self, BufReader, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -19,7 +19,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::ipc::{encode_activation_message, read_activation_message, ActivationMessage};
+use crate::ipc::{
+    decode_activation_message, encode_activation_message, ActivationMessage, ACTIVATION_MAX_BYTES,
+};
 use crate::linux::paths::LinuxPaths;
 use crate::traits::{
     PlatformError, PlatformResult, SingleInstance, SingleInstanceListener, SingleInstanceOutcome,
@@ -28,8 +30,10 @@ use crate::traits::{
 
 /// 监听线程无连接时的 accept 轮询休眠间隔。
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// 单条热唤起连接读超时。
+/// 单条热唤起连接每次 read 的超时上限。
 const CONN_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// 单条热唤起连接读取总期限（防慢速滴灌占住监听线程）。
+const CONN_TOTAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// 热唤起转发连不上时的最大重试窗口。
 const FORWARD_RETRY_WINDOW: Duration = Duration::from_secs(2);
 /// 热唤起转发重试间隔。
@@ -42,6 +46,7 @@ pub struct LinuxSingleInstance {
     paths: LinuxPaths,
     lock_path: PathBuf,
     socket_path: PathBuf,
+    conn_total_timeout: Duration,
 }
 
 impl LinuxSingleInstance {
@@ -53,7 +58,14 @@ impl LinuxSingleInstance {
             paths,
             lock_path,
             socket_path,
+            conn_total_timeout: CONN_TOTAL_TIMEOUT,
         }
+    }
+
+    /// 调整单条热唤起连接读取总期限（默认 1 秒，测试可缩短避免慢或抖动）。
+    pub fn with_conn_total_timeout(mut self, timeout: Duration) -> Self {
+        self.conn_total_timeout = timeout;
+        self
     }
 
     /// 返回当前锁文件路径。
@@ -109,6 +121,7 @@ impl SingleInstance for LinuxSingleInstance {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
         let socket_path = self.socket_path.clone();
+        let conn_total_timeout = self.conn_total_timeout;
 
         let join = match thread::Builder::new()
             .name("biliyt-single-instance".to_string())
@@ -118,7 +131,9 @@ impl SingleInstance for LinuxSingleInstance {
                 while !stop_for_thread.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
-                            if let Ok(Some(msg)) = read_single_activation(stream) {
+                            if let Ok(Some(msg)) =
+                                read_single_activation(stream, conn_total_timeout)
+                            {
                                 let _ = tx.send(msg);
                             }
                         }
@@ -184,18 +199,65 @@ impl SingleInstance for LinuxSingleInstance {
     }
 }
 
-/// 读取单条连接上的热唤起消息；任何超时、坏消息或非法 URL 均静默返回 `Ok(None)`。
-fn read_single_activation(stream: UnixStream) -> PlatformResult<Option<ActivationMessage>> {
+/// 读取单条连接上的热唤起消息；严守总期限与字节上限。
+/// 任何超时、慢速滴灌超期、坏消息或非法 URL 均静默返回 `Ok(None)`。
+fn read_single_activation(
+    mut stream: UnixStream,
+    total_timeout: Duration,
+) -> PlatformResult<Option<ActivationMessage>> {
     // 监听 socket 处于非阻塞模式，accepted 连接须显式切回阻塞并配读超时
     if stream.set_nonblocking(false).is_err() {
         return Ok(None);
     }
-    if stream.set_read_timeout(Some(CONN_READ_TIMEOUT)).is_err() {
+    let deadline = Instant::now() + total_timeout;
+    let limit = ACTIVATION_MAX_BYTES + 1;
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        // 至少 1ms，避免亚微秒值在 POSIX SO_RCVTIMEO 中被截断为 0（无限阻塞）
+        let step_timeout = remaining
+            .min(CONN_READ_TIMEOUT)
+            .max(Duration::from_millis(1));
+        if stream.set_read_timeout(Some(step_timeout)).is_err() {
+            return Ok(None);
+        }
+        let remaining_cap = limit.saturating_sub(buf.len());
+        if remaining_cap == 0 {
+            return Ok(None);
+        }
+        let to_read = remaining_cap.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let start = buf.len();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(rel) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    buf.truncate(start + rel + 1);
+                    break;
+                }
+                if buf.len() > ACTIVATION_MAX_BYTES {
+                    return Ok(None);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        }
+    }
+
+    if buf.is_empty() || buf.len() > ACTIVATION_MAX_BYTES {
         return Ok(None);
     }
-    let mut reader = BufReader::new(stream);
-    match read_activation_message(&mut reader) {
-        Ok(msg) => Ok(msg),
+    let Ok(line) = std::str::from_utf8(&buf) else {
+        return Ok(None);
+    };
+    match decode_activation_message(line) {
+        Ok(msg) => Ok(Some(msg)),
         Err(_) => Ok(None),
     }
 }

@@ -2,9 +2,10 @@
 //!
 //! - **互斥体命名取舍**：默认使用 `Local\BiliYTPlayer_SingleInstance`，与 legacy Python 版保持同名，
 //!   避免用户电脑上同时跑起 Rust 版与 legacy 日用版两个主实例抢占 mpv 管道。
-//! - **热唤起通道**：使用独立命名管道 `\\.\pipe\BiliYTPlayer_SingleInstance_IPC`（与 mpv IPC
-//!   管道隔离），严格走版本化 JSON 行协议（[`encode_activation_message`] / [`decode_activation_message`]），
-//!   绝不触碰系统剪贴板。
+//! - **热唤起通道**：使用按当前用户 + 会话 ID 隔离的命名管道
+//!   `\\.\pipe\BiliYTPlayer_SingleInstance_IPC_<user>_s<session>`（与 mpv IPC 管道隔离，
+//!   避免多用户/多会话下全局管道命名空间碰撞），严格走版本化 JSON 行协议
+//!   （[`encode_activation_message`] / [`decode_activation_message`]），绝不触碰系统剪贴板。
 //! - **防挂死设计**：
 //!   1. 无人连接时停止：`WorkerHandle::with_on_stop` 发起一次哑连接唤醒阻塞中的 `ConnectNamedPipe`；
 //!   2. 客户端连上不发数据/只发半行：服务端用 `PeekNamedPipe` 轮询配合 ~2 秒总时限与停止标志，
@@ -26,10 +27,11 @@ use crate::traits::{
     WorkerHandle,
 };
 use crate::win::ffi::{
-    is_pipe_eof_error, last_error_code, last_os_error, os_error_from_win32, to_wide_null,
-    write_all_handle, ConnectNamedPipe, CreateFileW, CreateMutexW, CreateNamedPipeW,
-    DisconnectNamedPipe, OwnedHandle, PeekNamedPipe, ReadFile, WaitNamedPipeW, DWORD,
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    from_wide_bounded, is_pipe_eof_error, last_error_code, last_os_error, os_error_from_win32,
+    to_wide_null, write_all_handle, ConnectNamedPipe, CreateFileW, CreateMutexW, CreateNamedPipeW,
+    DisconnectNamedPipe, GetCurrentProcessId, GetUserNameW, OwnedHandle, PeekNamedPipe,
+    ProcessIdToSessionId, ReadFile, WaitNamedPipeW, DWORD, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, FILE_FLAG_FIRST_PIPE_INSTANCE, GENERIC_WRITE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -37,8 +39,93 @@ use crate::win::ffi::{
 
 /// 默认单实例互斥体名称（与 legacy 同名，防 Rust 版与 Python 日用版双开冲突）。
 pub const DEFAULT_MUTEX_NAME: &str = r"Local\BiliYTPlayer_SingleInstance";
-/// 默认热唤起命名管道名称（独立于 mpv IPC 管道）。
+/// 默认热唤起命名管道前缀（实际管道名追加 `_<user>_s<session>` 按用户与会话隔离）。
 pub const DEFAULT_ACTIVATION_PIPE_NAME: &str = r"\\.\pipe\BiliYTPlayer_SingleInstance_IPC";
+/// 管道名中用户名段最大长度（截断以控制总长度远低于 Windows 256 字符限制）。
+const MAX_PIPE_USER_LEN: usize = 64;
+
+/// 清洗管道名中的用户名段：仅保留 ASCII 字母、数字、`-` 与 `_`，其余字符替换为 `_`，
+/// 并截断至 [`MAX_PIPE_USER_LEN`] 个字符；空串或纯空白回退为 `"default"`。
+pub fn sanitize_pipe_user_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    trimmed
+        .chars()
+        .take(MAX_PIPE_USER_LEN)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 生成按用户与会话隔离的热唤起命名管道名（监听端与转发端必须共用本函数）。
+pub fn format_activation_pipe_name(prefix: &str, session_id: u32, user: &str) -> String {
+    let clean_user = sanitize_pipe_user_segment(user);
+    format!("{prefix}_{clean_user}_s{session_id}")
+}
+
+fn current_session_id() -> u32 {
+    let mut sid: DWORD = 0;
+    // SAFETY: `GetCurrentProcessId` 无前提条件；`&mut sid` 为有效可写 `DWORD` 指针。
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    if ok != 0 {
+        sid
+    } else {
+        0
+    }
+}
+
+fn current_username_from_win32() -> Option<String> {
+    let mut buf = [0u16; 257];
+    let mut len: DWORD = buf.len() as DWORD;
+    // SAFETY: `buf` 长度为 257 个 UTF-16 单元（UNLEN 256 + 结尾 NUL），`len` 传入精确容量。
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+    if ok != 0 {
+        let units = (len as usize).min(buf.len());
+        let name = from_wide_bounded(&buf[..units]);
+        return (!name.trim().is_empty()).then_some(name);
+    }
+    let err = last_error_code();
+    if err == ERROR_INSUFFICIENT_BUFFER && len > 0 {
+        let mut dyn_buf = vec![0u16; len as usize];
+        let mut dyn_len: DWORD = dyn_buf.len() as DWORD;
+        // SAFETY: `dyn_buf` 长度等于上一次调用返回的所需字符数 `len`（含结尾 NUL）。
+        let ok2 = unsafe { GetUserNameW(dyn_buf.as_mut_ptr(), &mut dyn_len) };
+        if ok2 != 0 {
+            let units = (dyn_len as usize).min(dyn_buf.len());
+            let name = from_wide_bounded(&dyn_buf[..units]);
+            return (!name.trim().is_empty()).then_some(name);
+        }
+    }
+    None
+}
+
+fn current_pipe_user() -> String {
+    if let Some(name) = current_username_from_win32() {
+        return name;
+    }
+    if let Ok(name) = std::env::var("USERNAME") {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    "default".to_string()
+}
+
+/// 返回当前进程（当前用户 + 当前会话）的热唤起命名管道名。
+pub fn default_activation_pipe_name() -> String {
+    format_activation_pipe_name(
+        DEFAULT_ACTIVATION_PIPE_NAME,
+        current_session_id(),
+        &current_pipe_user(),
+    )
+}
 
 /// 单个客户端连接后等待其发完消息的总时限（防恶意外连占坑不发数据）。
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,11 +153,11 @@ pub struct WindowsSingleInstance {
 }
 
 impl WindowsSingleInstance {
-    /// 构造默认日用单实例守卫。
+    /// 构造默认日用单实例守卫（管道名按当前用户 + 会话 ID 隔离）。
     pub fn new() -> Self {
         Self {
             mutex_name: DEFAULT_MUTEX_NAME.to_string(),
-            pipe_name: DEFAULT_ACTIVATION_PIPE_NAME.to_string(),
+            pipe_name: default_activation_pipe_name(),
             client_read_timeout: CLIENT_READ_TIMEOUT,
             forward_timeout: FORWARD_CONNECT_TIMEOUT,
         }
@@ -272,7 +359,9 @@ fn serve_activation_loop(
 
         let raw_bytes = read_activation_bytes_bounded(&pipe, &stop, client_read_timeout);
 
-        // 断开并关闭当前管道实例（下一轮重建新实例，保证客户端收到清晰 EOF）
+        // 断开并关闭当前管道实例（下一轮重建新实例，保证客户端收到清晰 EOF）。
+        // 已知限制（本单不重构）：drop(pipe) 到下一轮 create_activation_pipe_instance 之间存在极短
+        // 0 实例窗口，转发端依赖 forward_activation 的 ERROR_FILE_NOT_FOUND 重试兜底。
         // SAFETY: `pipe` 为当前已连接的服务端命名管道句柄。
         unsafe {
             DisconnectNamedPipe(pipe.as_raw());
@@ -434,5 +523,39 @@ impl SingleInstance for WindowsSingleInstance {
                 return Err(PlatformError::Io(os_error_from_win32(err)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_pipe_user_segment_replaces_special_chars_and_empty_fallback() {
+        assert_eq!(sanitize_pipe_user_segment("Alice_01-dev"), "Alice_01-dev");
+        assert_eq!(
+            sanitize_pipe_user_segment(r"DOMAIN\Alice Smith.jr"),
+            "DOMAIN_Alice_Smith_jr"
+        );
+        assert_eq!(sanitize_pipe_user_segment(""), "default");
+        assert_eq!(sanitize_pipe_user_segment("   \t "), "default");
+    }
+
+    #[test]
+    fn sanitize_pipe_user_segment_truncates_long_names() {
+        let long = "a".repeat(MAX_PIPE_USER_LEN + 20);
+        let cleaned = sanitize_pipe_user_segment(&long);
+        assert_eq!(cleaned.len(), MAX_PIPE_USER_LEN);
+        assert!(cleaned.chars().all(|c| c == 'a'));
+    }
+
+    #[test]
+    fn format_activation_pipe_name_isolates_user_and_session() {
+        let a_s1 = format_activation_pipe_name(DEFAULT_ACTIVATION_PIPE_NAME, 1, "Alice");
+        let b_s1 = format_activation_pipe_name(DEFAULT_ACTIVATION_PIPE_NAME, 1, "Bob");
+        let a_s2 = format_activation_pipe_name(DEFAULT_ACTIVATION_PIPE_NAME, 2, "Alice");
+        assert_eq!(a_s1, r"\\.\pipe\BiliYTPlayer_SingleInstance_IPC_Alice_s1");
+        assert_ne!(a_s1, b_s1);
+        assert_ne!(a_s1, a_s2);
     }
 }

@@ -1019,3 +1019,133 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
     assert_eq!(snap_yt.index, -1);
     assert!(snap_yt.gen > snap_bv2.gen);
 }
+
+#[test]
+fn bili_playurl_failure_keeps_episode_state_empty_and_no_loaded_event() {
+    let tmp = TempDir::new("playurl-fail-ep");
+    let spawn_log = tmp.path().join("mpv_spawns.txt");
+    let fake_mpv = tmp.path().join("fake-mpv-count.sh");
+    write_executable(
+        &fake_mpv,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 0\n",
+            spawn_log.display()
+        ),
+    );
+
+    let fail_playurl = Arc::new(AtomicBool::new(false));
+    let fail_playurl_srv = Arc::clone(&fail_playurl);
+    let srv = LoopbackServer::spawn(move |path| {
+        if path.starts_with("/x/web-interface/nav") {
+            MockResponse::json(
+                r#"{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#,
+            )
+        } else if path.starts_with("/x/web-interface/view") {
+            MockResponse::json(
+                r#"{"code":0,"data":{"title":"测试合集","pages":[{"page":1,"cid":101,"part":"第一P"},{"page":2,"cid":202,"part":"第二P"}]}}"#,
+            )
+        } else if path.starts_with("/x/player/wbi/playurl") {
+            if fail_playurl_srv.load(Ordering::Acquire) {
+                MockResponse::json(r#"{"code":-404,"message":"playurl unavailable"}"#)
+            } else {
+                MockResponse::json(
+                    r#"{"code":0,"data":{"dash":{"video":[{"id":80,"bandwidth":5000000,"codecid":7,"codecs":"avc1","baseUrl":"https://cdn.local/bv_v.m4s"}],"audio":[{"id":30280,"bandwidth":192000,"codecs":"mp4a.40.2","baseUrl":"https://cdn.local/bv_a.m4s"}]}}}"#,
+                )
+            }
+        } else {
+            MockResponse {
+                status: 404,
+                reason: "Not Found",
+                headers: vec![],
+                body: "{}".into(),
+            }
+        }
+    });
+
+    let ipc = Arc::new(FakeMpvIpc::new("/tmp/fake-bili-ep-fail.sock", false));
+    let guard = Arc::new(FakeProcessGuard {
+        list_calls: AtomicUsize::new(0),
+    });
+    let bundle = PlatformBundle {
+        mpv_ipc: Some(ipc),
+        process_guard: Some(guard),
+        ..PlatformBundle::unavailable()
+    };
+
+    let mut cfg = make_base_config(&tmp, bundle, &fake_mpv, DevLogger::disabled());
+    cfg.bili_api_base = Some(srv.base_url.clone());
+    cfg.initial_sessdata = Sessdata::new("FAKE_EP_FAIL_SESS");
+
+    let mut engine = RealPlaybackEngine::new(cfg, || {});
+    let (tx, rx) = mpsc::channel();
+
+    // 1) 第一次播放成功，确认剧集上下文已建立且发出 EpisodesLoaded
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(2),
+        },
+        &tx,
+    );
+    let snap_ok = engine
+        .episode_snapshot()
+        .expect("episode controller active");
+    assert_eq!(snap_ok.len, 2);
+    assert_eq!(snap_ok.index, 1);
+    let ok_evs = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("剧集列表 2 集")))
+    });
+    assert!(ok_evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("剧集列表 2 集"))));
+
+    // 等待第一次假 mpv 确实启动并写入一次 spawn 记录，避免与第二次断言竞争
+    let first_spawns = read_argv_when_ready(&spawn_log);
+    assert_eq!(first_spawns.len(), 1);
+
+    // 2) 切到「剧集列表 fetch 成功但 playurl 失败」
+    fail_playurl.store(true, Ordering::Release);
+    engine.play(
+        &MatchedLink {
+            kind: LinkKind::Bili,
+            id: "BV1xx411c7mD".to_string(),
+            page: Some(1),
+        },
+        &tx,
+    );
+
+    let fail_evs = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+        evs.iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("playurl unavailable")))
+    });
+    assert!(
+        fail_evs
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("playurl unavailable"))),
+        "expected playurl failure event, got: {fail_evs:?}"
+    );
+    assert!(
+        fail_evs
+            .iter()
+            .all(|e| !matches!(e, EngineEvent::Log(s) if s.contains("剧集列表"))),
+        "EpisodesLoaded must not be emitted when playurl fails: {fail_evs:?}"
+    );
+    let spawns_after: Vec<String> = fs::read_to_string(&spawn_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        spawns_after.len(),
+        1,
+        "mpv must not be spawned on playurl failure: {spawns_after:?}"
+    );
+
+    let snap_after = engine.episode_snapshot().unwrap();
+    assert_eq!(snap_after.len, 0);
+    assert_eq!(snap_after.index, -1);
+    assert!(snap_after.current.is_none());
+    assert!(snap_after.gen > snap_ok.gen);
+}

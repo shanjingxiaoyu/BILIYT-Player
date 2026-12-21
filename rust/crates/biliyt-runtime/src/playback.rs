@@ -307,6 +307,12 @@ struct EpisodeCtx {
     pgc: bool,
 }
 
+struct PendingEpisodes {
+    episodes: Vec<Episode>,
+    index: usize,
+    ctx: EpisodeCtx,
+}
+
 struct TrackedMpv {
     pid: u32,
     /// 下一次起播主动清退前先置 `true`，避免旧监控线程把主动清退误报成异常早期退出。
@@ -741,15 +747,18 @@ impl PlaybackSession {
             cid,
         });
 
-        // 2) 剧集列表
-        match ep_source {
+        // 2) 剧集列表：先暂存到局部 pending，待取流与选流全部成功后再按启动模式生效；
+        //    任何失败路径都保持 clear_episodes() 后的空上下文，且不发 EpisodesLoaded。
+        let pending_episodes = match ep_source {
             None => {
                 sink.on_event(PlaybackEvent::MediaNoEpisodes);
+                None
             }
             Some(src) => {
                 if !self.config.enable_episodes {
                     sink.on_event(PlaybackEvent::EpisodesUnsupportedByHost);
-                } else if let Some(ctrl) = self.episode_controller.as_ref() {
+                    None
+                } else if self.episode_controller.is_some() {
                     let eps_res = match src {
                         EpSource::Bili(bv) => client.fetch_episode_list_bili(&sd, &bv),
                         EpSource::Season { is_ep, id } => {
@@ -759,7 +768,6 @@ impl PlaybackSession {
                     match eps_res {
                         Ok(eps) => {
                             let idx = eps.iter().position(|e| e.cid == cid).unwrap_or(0);
-                            let len = eps.len();
                             let ctx = EpisodeCtx {
                                 client: Arc::clone(&client),
                                 sessdata: self.sessdata.clone(),
@@ -767,22 +775,26 @@ impl PlaybackSession {
                                 sub_key: Some(sub_key.clone()),
                                 pgc: is_pgc,
                             };
-                            ctrl.set_episodes(eps, idx as i64, Some(ctx));
-                            sink.on_event(PlaybackEvent::EpisodesLoaded {
-                                count: len,
-                                current_one_based: idx + 1,
-                            });
+                            Some(PendingEpisodes {
+                                episodes: eps,
+                                index: idx,
+                                ctx,
+                            })
                         }
                         Err(err) => {
                             sink.on_event(PlaybackEvent::EpisodesFetchFailed(err.to_string()));
+                            None
                         }
                     }
-                } else if !self.missing_ipc_episode_logged {
-                    self.missing_ipc_episode_logged = true;
-                    sink.on_event(PlaybackEvent::MissingIpcForEpisodes);
+                } else {
+                    if !self.missing_ipc_episode_logged {
+                        self.missing_ipc_episode_logged = true;
+                        sink.on_event(PlaybackEvent::MissingIpcForEpisodes);
+                    }
+                    None
                 }
             }
-        }
+        };
 
         // 3) playurl（番剧走 PGC API）
         let playurl_res = if is_pgc {
@@ -842,7 +854,7 @@ impl PlaybackSession {
                 audio_url: picked.audio_url,
             },
         };
-        self.launch_mpv(mpv_exe, launch, sink)
+        self.launch_mpv_with_episodes(mpv_exe, launch, pending_episodes, sink)
     }
 
     /// 使用已准备好的 `mpv_exe` / `config_dir` / `ipc` / `lua_script` 执行 YouTube 播放编排
@@ -1065,32 +1077,67 @@ impl PlaybackSession {
         self.launch_mpv(mpv_exe, launch, sink)
     }
 
+    fn apply_pending_episodes(&self, pending: Option<PendingEpisodes>) -> Option<(usize, usize)> {
+        let pending = pending?;
+        let ctrl = self.episode_controller.as_ref()?;
+        let count = pending.episodes.len();
+        let current_one_based = pending.index + 1;
+        ctrl.set_episodes(pending.episodes, pending.index as i64, Some(pending.ctx));
+        Some((count, current_one_based))
+    }
+
     fn launch_mpv(
         &mut self,
         mpv_exe: &Path,
         launch: MpvLaunch,
         sink: &mut dyn PlaybackSink,
     ) -> i32 {
+        self.launch_mpv_with_episodes(mpv_exe, launch, None, sink)
+    }
+
+    fn launch_mpv_with_episodes(
+        &mut self,
+        mpv_exe: &Path,
+        launch: MpvLaunch,
+        pending_episodes: Option<PendingEpisodes>,
+        sink: &mut dyn PlaybackSink,
+    ) -> i32 {
         match self.config.launch_mode {
-            LaunchMode::Blocking => self.launch_mpv_blocking(launch, sink),
+            LaunchMode::Blocking => self.launch_mpv_blocking(launch, pending_episodes, sink),
             LaunchMode::NonBlocking => {
-                self.launch_mpv_non_blocking(mpv_exe, launch, sink);
+                self.launch_mpv_non_blocking(mpv_exe, launch, pending_episodes, sink);
                 0
             }
         }
     }
 
-    fn launch_mpv_blocking(&self, mut launch: MpvLaunch, sink: &mut dyn PlaybackSink) -> i32 {
+    fn launch_mpv_blocking(
+        &self,
+        mut launch: MpvLaunch,
+        pending_episodes: Option<PendingEpisodes>,
+        sink: &mut dyn PlaybackSink,
+    ) -> i32 {
         // 红线兜底：阻塞模式强制静默，绝不传 --log-file
         launch.log_file = None;
 
+        // 阻塞模式无后台监听线程，spawn 前写入剧集；若 spawn 失败则回滚清空。
+        let applied_ep_info = self.apply_pending_episodes(pending_episodes);
         let proc = match MpvProcess::spawn(&launch) {
             Ok(p) => p,
             Err(err) => {
+                if applied_ep_info.is_some() {
+                    self.clear_episodes();
+                }
                 sink.on_event(PlaybackEvent::MpvSpawnFailed(err.to_string()));
                 return 1;
             }
         };
+        if let Some((count, current_one_based)) = applied_ep_info {
+            sink.on_event(PlaybackEvent::EpisodesLoaded {
+                count,
+                current_one_based,
+            });
+        }
         sink.on_event(PlaybackEvent::MpvStarted { pid: proc.pid() });
         match proc.wait() {
             Ok(exit) => {
@@ -1118,6 +1165,7 @@ impl PlaybackSession {
         &mut self,
         mpv_exe: &Path,
         mut launch: MpvLaunch,
+        pending_episodes: Option<PendingEpisodes>,
         sink: &mut dyn PlaybackSink,
     ) {
         // 日志开关接线：Release 为 None，仅开发态或显式开启时填 Some（红线 22）
@@ -1168,14 +1216,25 @@ impl PlaybackSession {
             let _ = pause.pause_browser_media();
         }
 
-        // 3. 启动 mpv（不阻塞等待退出）
+        // 3. 在旧 mpv 清退完成之后、新 mpv spawn 之前生效剧集列表；
+        //    避免清退窗口内旧 mpv 监听线程按新列表错位切集。若 spawn 失败则回滚清空。
+        let applied_ep_info = self.apply_pending_episodes(pending_episodes);
         let proc = match MpvProcess::spawn(&launch) {
             Ok(p) => p,
             Err(err) => {
+                if applied_ep_info.is_some() {
+                    self.clear_episodes();
+                }
                 sink.on_event(PlaybackEvent::MpvSpawnFailed(err.to_string()));
                 return;
             }
         };
+        if let Some((count, current_one_based)) = applied_ep_info {
+            sink.on_event(PlaybackEvent::EpisodesLoaded {
+                count,
+                current_one_based,
+            });
+        }
         let pid = proc.pid();
         let evicted = Arc::new(AtomicBool::new(false));
         self.current_mpv = Some(TrackedMpv {

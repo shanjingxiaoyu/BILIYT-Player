@@ -259,6 +259,8 @@ extern "system" {
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn GetCurrentProcessId() -> DWORD;
+    pub fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -333,6 +335,7 @@ extern "system" {
         lpftLastWriteTime: *mut c_void,
     ) -> i32;
     pub fn RegCloseKey(hKey: HKEY) -> i32;
+    pub fn GetUserNameW(lpBuffer: *mut u16, pcbBuffer: *mut DWORD) -> BOOL;
 }
 
 // ============================================================================

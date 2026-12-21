@@ -16,7 +16,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -257,6 +257,63 @@ fn single_instance_lock_forwarding_bad_message_stale_socket_and_shutdown() {
         SingleInstanceOutcome::AlreadyRunning => panic!("should re-acquire after stop"),
     };
     listener2.stop();
+}
+
+#[test]
+fn single_instance_slow_drip_times_out_and_normal_activation_succeeds() {
+    let tmp = TempDir::new("single-inst-drip");
+    let paths = isolated_paths(tmp.path());
+    let sock_path = paths.instance_socket();
+
+    let inst =
+        LinuxSingleInstance::new(paths.clone()).with_conn_total_timeout(Duration::from_millis(200));
+    let listener = match inst.acquire().expect("primary acquire") {
+        SingleInstanceOutcome::Primary(l) => l,
+        SingleInstanceOutcome::AlreadyRunning => panic!("should be primary"),
+    };
+
+    // 慢速滴灌：每 40ms 发 1 字节（远低于单次 500ms 读超时），持续约 1s，
+    // 没有总期限时会霸占监听线程直到发完或断开。
+    let drip_done = Arc::new(AtomicBool::new(false));
+    let drip_done_t = Arc::clone(&drip_done);
+    let drip_sock = sock_path.clone();
+    let drip_handle = thread::spawn(move || {
+        if let Ok(mut s) = UnixStream::connect(&drip_sock) {
+            for _ in 0..30 {
+                if drip_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                if s.write_all(b"{").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+    });
+
+    // 等滴灌线程连上后再投递正常激活消息
+    thread::sleep(Duration::from_millis(20));
+    let expected = ActivationMessage::OpenUrl {
+        url: "https://www.bilibili.com/video/BV1drip411test".to_string(),
+    };
+    let send_start = Instant::now();
+    inst.forward_activation(&expected)
+        .expect("forward valid url after slow-drip timeout");
+    let received = listener
+        .receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("normal activation must arrive after drip times out");
+    assert_eq!(received, expected);
+    assert!(
+        send_start.elapsed() < Duration::from_millis(1200),
+        "normal activation delayed too long: {:?}",
+        send_start.elapsed()
+    );
+
+    drip_done.store(true, Ordering::Release);
+    let _ = drip_handle.join();
+    listener.stop();
 }
 
 // ============================================================================

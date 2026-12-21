@@ -574,27 +574,25 @@ fn create_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read_fd, write_fd))
 }
 
-fn read_offer_text(
-    conn: &Connection,
-    offer: &BoundOffer,
-    mimes: &[String],
+/// 在超时与可选 `stop` 标志约束下从非阻塞管道读取剪贴板文本。
+///
+/// - `stop` 置位时立即返回 `Ok(None)`，避免退出时 join 卡满整个超时窗口；
+/// - 正常读到 EOF 返回 `Ok(Some(text))`；
+/// - 超时或超过 `MAX_CLIPBOARD_BYTES` 返回 `Err(...)`。
+fn read_pipe_bytes_bounded(
+    read_fd: &OwnedFd,
+    mime: &str,
     timeout: Duration,
-) -> PlatformResult<String> {
-    let Some(mime) = pick_best_mime(mimes) else {
-        return Ok(String::new());
-    };
-    let (read_fd, write_fd) = create_nonblocking_pipe()?;
-    offer.receive(mime.to_string(), write_fd.as_fd());
-    conn.flush()
-        .map_err(|e| PlatformError::Other(format!("Wayland offer.receive flush 失败: {e}")))?;
-    // 关闭本端写端，以便对端写完关闭后立即收到 EOF
-    drop(write_fd);
-
+    stop: Option<&AtomicBool>,
+) -> PlatformResult<Option<String>> {
     let mut out = Vec::new();
     let mut tmp = [0u8; 8192];
     let deadline = Instant::now() + timeout;
 
     loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(PlatformError::Other(
@@ -604,6 +602,9 @@ fn read_offer_text(
         let wait = (deadline - now).min(Duration::from_millis(50));
         if !poll_fd_readable(read_fd.as_raw_fd(), wait)? {
             continue;
+        }
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
         }
         // SAFETY: `read_fd` 有效，`tmp` 为可写缓冲区。
         let n = unsafe { libc::read(read_fd.as_raw_fd(), tmp.as_mut_ptr().cast(), tmp.len()) };
@@ -627,11 +628,32 @@ fn read_offer_text(
         out.extend_from_slice(&tmp[..n]);
     }
 
-    if mime == "STRING" {
-        Ok(out.into_iter().map(char::from).collect())
+    let text = if mime == "STRING" {
+        out.into_iter().map(char::from).collect()
     } else {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    Ok(Some(text))
+}
+
+fn read_offer_text(
+    conn: &Connection,
+    offer: &BoundOffer,
+    mimes: &[String],
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> PlatformResult<Option<String>> {
+    let Some(mime) = pick_best_mime(mimes) else {
+        return Ok(Some(String::new()));
+    };
+    let (read_fd, write_fd) = create_nonblocking_pipe()?;
+    offer.receive(mime.to_string(), write_fd.as_fd());
+    conn.flush()
+        .map_err(|e| PlatformError::Other(format!("Wayland offer.receive flush 失败: {e}")))?;
+    // 关闭本端写端，以便对端写完关闭后立即收到 EOF
+    drop(write_fd);
+
+    read_pipe_bytes_bounded(&read_fd, mime, timeout, stop)
 }
 
 /// 通过 Wayland data-control 一次性读取当前剪贴板文本。
@@ -644,7 +666,9 @@ pub fn read_clipboard_text(
     let (conn, _queue, mut state) =
         bind_data_control_session(wayland_display, xdg_runtime_dir, protocol, timeout)?;
     let res = match state.current_selection.as_ref() {
-        Some((offer, mimes)) => read_offer_text(&conn, offer, mimes, timeout),
+        Some((offer, mimes)) => {
+            read_offer_text(&conn, offer, mimes, timeout, None).map(|opt| opt.unwrap_or_default())
+        }
         None => Ok(String::new()),
     };
     state.cleanup();
@@ -684,15 +708,25 @@ pub fn start_wayland_watch(
                     last_seq = state.selection_seq;
                     match state.current_selection.as_ref() {
                         Some((offer, mimes)) => {
-                            if let Ok(text) = read_offer_text(&conn, offer, mimes, read_timeout) {
-                                if text.is_empty() {
-                                    last_emitted = None;
-                                } else if last_emitted.as_deref() != Some(text.as_str()) {
-                                    last_emitted = Some(text.clone());
-                                    if tx.send(ClipboardEvent { text }).is_err() {
-                                        break;
+                            match read_offer_text(
+                                &conn,
+                                offer,
+                                mimes,
+                                read_timeout,
+                                Some(stop_flag.as_ref()),
+                            ) {
+                                Ok(Some(text)) => {
+                                    if text.is_empty() {
+                                        last_emitted = None;
+                                    } else if last_emitted.as_deref() != Some(text.as_str()) {
+                                        last_emitted = Some(text.clone());
+                                        if tx.send(ClipboardEvent { text }).is_err() {
+                                            break;
+                                        }
                                     }
                                 }
+                                Ok(None) => break,
+                                Err(_) => {}
                             }
                         }
                         None => {
@@ -729,4 +763,58 @@ pub fn start_wayland_watch(
         receiver: rx,
         handle: WorkerHandle::new(stop, join),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn read_pipe_bytes_bounded_returns_none_promptly_on_stop() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().expect("pipe2");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_setter = Arc::clone(&stop);
+
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            stop_setter.store(true, Ordering::Release);
+            // 保持写端存活直至读取函数退出，确认退出由 stop 触发而非 EOF
+            thread::sleep(Duration::from_millis(200));
+            drop(write_fd);
+        });
+
+        let start = Instant::now();
+        let res = read_pipe_bytes_bounded(
+            &read_fd,
+            "text/plain;charset=utf-8",
+            Duration::from_secs(2),
+            Some(stop.as_ref()),
+        );
+        let elapsed = start.elapsed();
+
+        assert!(matches!(res, Ok(None)), "expected Ok(None), got {res:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stop took too long: {elapsed:?}"
+        );
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn read_pipe_bytes_bounded_reads_normal_text_and_eof() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().expect("pipe2");
+        let mut writer = std::fs::File::from(write_fd);
+        writer.write_all("你好 Wayland".as_bytes()).unwrap();
+        drop(writer);
+
+        let stop = AtomicBool::new(false);
+        let res = read_pipe_bytes_bounded(
+            &read_fd,
+            "text/plain;charset=utf-8",
+            Duration::from_secs(1),
+            Some(&stop),
+        );
+        assert_eq!(res.unwrap(), Some("你好 Wayland".to_string()));
+    }
 }
