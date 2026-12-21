@@ -1,12 +1,17 @@
-//! `RealPlaybackEngine` 离线端到端集成测试（仅 Unix 生效：使用假 shell 脚本充当 mpv / yt-dlp）。
+//! `RealPlaybackEngine` 离线端到端集成测试。
 //!
-//! 全程零外网、零真 mpv、零真扫码：通过 loopback HTTP 服务器、假脚本与假平台 trait 对象验证全链路。
-
-#![cfg(unix)]
+//! - Unix：全量 7 条用例（假 shell 脚本充当 mpv / yt-dlp）；
+//! - Windows：移植 3 条核心接线用例（`bili_bv_full_flow_redlines_history_and_missing_backend_skip_once`、
+//!   `early_exit_is_reported_to_gui_log`、`md_and_youtube_clear_episode_state_and_backends_are_invoked`），
+//!   沿用 `biliyt-net/tests/subproc_runner.rs` 的 `win_helper_exe` 先例现编极小原生 Rust 助手 exe，
+//!   通过同级 `<exe名>.fake.json` 配置行为（零环境变量，并行隔离）。
+//!
+//! 全程零外网、零真 mpv、零真扫码：通过 loopback HTTP 服务器、假可执行文件与假平台 trait 对象验证全链路。
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,6 +68,7 @@ fn rust_config_dir() -> PathBuf {
         .join("config")
 }
 
+#[cfg(unix)]
 fn write_executable(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
     let mut perms = fs::metadata(path).unwrap().permissions();
@@ -70,6 +76,7 @@ fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+#[cfg(unix)]
 fn write_fake_mpv(dir: &Path, argv_log: &Path, exit_code: i32, stderr_msg: &str) -> PathBuf {
     let script_path = dir.join("fake-mpv.sh");
     let body = format!(
@@ -92,8 +99,428 @@ fn write_fake_mpv(dir: &Path, argv_log: &Path, exit_code: i32, stderr_msg: &str)
     script_path
 }
 
+#[cfg(unix)]
+fn write_fake_ytdlp(dir: &Path, stdout_json: &str) -> PathBuf {
+    let script_path = dir.join("yt-dlp-ep.sh");
+    let escaped = stdout_json.replace('\'', "'\\''");
+    write_executable(
+        &script_path,
+        &format!("#!/bin/sh\nprintf '%s\\n' '{escaped}'\n"),
+    );
+    script_path
+}
+
+#[cfg(windows)]
+mod win_helper {
+    use std::env;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// 纯 `std` 原生助手源码：启动时读取同级 `<exe名>.fake.json`，零外部 crate、零环境变量、零 FFI。
+    ///
+    /// JSON 字段（全部可选，缺省值为空/false/0）：
+    /// - `argv_log`: string，参数日志文件路径（`std::env::args_os().skip(1)` 逐行写入 `\n` 分隔）
+    /// - `record_argv`: bool，是否记录 argv
+    /// - `exit_code`: i32，进程退出码
+    /// - `stderr`: string，写入 stderr 的文本（自动补尾 `\n`）
+    /// - `stdout`: string，写入 stdout 的文本（自动补尾 `\n`）
+    /// - `stdout_file`: string，若非空则优先原样输出该文件内容到 stdout
+    const HELPER_SRC: &str = r##"
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+
+struct Config {
+    argv_log: String,
+    record_argv: bool,
+    exit_code: i32,
+    stderr: String,
+    stdout: String,
+    stdout_file: String,
+}
+
+impl Config {
+    fn empty() -> Self {
+        Self {
+            argv_log: String::new(),
+            record_argv: false,
+            exit_code: 0,
+            stderr: String::new(),
+            stdout: String::new(),
+            stdout_file: String::new(),
+        }
+    }
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected byte {} at {}, got {:?}",
+                expected as char, self.pos, other
+            )),
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid utf8 in \\u escape".to_string())?;
+        self.pos += 4;
+        u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex escape: {s}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("truncated escape sequence".to_string());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.parse_hex4()?;
+                            let code = if (0xD800..=0xDBFF).contains(&hi) {
+                                self.expect(b'\\')?;
+                                self.expect(b'u')?;
+                                let lo = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err("invalid low surrogate".to_string());
+                                }
+                                0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                            } else {
+                                hi as u32
+                            };
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("invalid unicode scalar: {code:#x}"))?;
+                            out.push(ch);
+                        }
+                        other => return Err(format!("unknown escape: \\{}", other as char)),
+                    }
+                }
+                0x00..=0x7F => out.push(b as char),
+                _ => {
+                    let start = self.pos - 1;
+                    let width = if b & 0b1110_0000 == 0b1100_0000 {
+                        2
+                    } else if b & 0b1111_0000 == 0b1110_0000 {
+                        3
+                    } else if b & 0b1111_1000 == 0b1111_0000 {
+                        4
+                    } else {
+                        return Err(format!("invalid utf8 lead byte at {start}"));
+                    };
+                    let end = start + width;
+                    if end > self.bytes.len() {
+                        return Err("truncated utf8 sequence".to_string());
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..end])
+                        .map_err(|_| format!("invalid utf8 sequence at {start}"))?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+
+    fn parse_bool(&mut self) -> Result<bool, String> {
+        if self.bytes[self.pos..].starts_with(b"true") {
+            self.pos += 4;
+            Ok(true)
+        } else if self.bytes[self.pos..].starts_with(b"false") {
+            self.pos += 5;
+            Ok(false)
+        } else {
+            Err(format!("expected bool at {}", self.pos))
+        }
+    }
+
+    fn parse_i32(&mut self) -> Result<i32, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digit_start {
+            return Err(format!("expected integer at {start}"));
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid integer utf8".to_string())?;
+        s.parse::<i32>().map_err(|e| format!("invalid i32 {s}: {e}"))
+    }
+
+    fn parse_config(mut self) -> Result<Config, String> {
+        let mut cfg = Config::empty();
+        self.skip_ws();
+        self.expect(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(cfg);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            self.skip_ws();
+            match key.as_str() {
+                "argv_log" => cfg.argv_log = self.parse_string()?,
+                "record_argv" => cfg.record_argv = self.parse_bool()?,
+                "exit_code" => cfg.exit_code = self.parse_i32()?,
+                "stderr" => cfg.stderr = self.parse_string()?,
+                "stdout" => cfg.stdout = self.parse_string()?,
+                "stdout_file" => cfg.stdout_file = self.parse_string()?,
+                other => return Err(format!("unknown config key: {other}")),
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(cfg);
+                }
+                other => {
+                    return Err(format!(
+                        "expected ',' or '}}' at {}, got {:?}",
+                        self.pos, other
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn config_path_for(exe: &Path) -> PathBuf {
+    let mut name = exe.file_name().expect("exe has file name").to_os_string();
+    name.push(".fake.json");
+    exe.with_file_name(name)
+}
+
+fn main() {
+    let exe = env::current_exe().expect("current_exe");
+    let cfg_path = config_path_for(&exe);
+    let raw = fs::read_to_string(&cfg_path)
+        .unwrap_or_else(|e| panic!("read helper config {}: {e}", cfg_path.display()));
+    let cfg = JsonCursor::new(&raw)
+        .parse_config()
+        .unwrap_or_else(|e| panic!("parse helper config {}: {e}", cfg_path.display()));
+
+    if cfg.record_argv && !cfg.argv_log.is_empty() {
+        let mut buf = String::new();
+        for arg in env::args_os().skip(1) {
+            buf.push_str(&arg.to_string_lossy());
+            buf.push('\n');
+        }
+        if let Err(e) = fs::write(&cfg.argv_log, buf) {
+            let _ = writeln!(io::stderr(), "helper failed to write argv_log: {e}");
+            let _ = io::stderr().flush();
+            process::exit(97);
+        }
+    }
+
+    if !cfg.stdout_file.is_empty() {
+        match fs::read(&cfg.stdout_file) {
+            Ok(bytes) => {
+                let mut out = io::stdout();
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "helper failed to read stdout_file: {e}");
+                let _ = io::stderr().flush();
+                process::exit(98);
+            }
+        }
+    } else if !cfg.stdout.is_empty() {
+        let mut out = io::stdout();
+        let _ = out.write_all(cfg.stdout.as_bytes());
+        if !cfg.stdout.ends_with('\n') {
+            let _ = out.write_all(b"\n");
+        }
+        let _ = out.flush();
+    }
+
+    if !cfg.stderr.is_empty() {
+        let mut err = io::stderr();
+        let _ = err.write_all(cfg.stderr.as_bytes());
+        if !cfg.stderr.ends_with('\n') {
+            let _ = err.write_all(b"\n");
+        }
+        let _ = err.flush();
+    }
+
+    process::exit(cfg.exit_code);
+}
+"##;
+
+    fn win_helper_exe() -> &'static Path {
+        static HELPER: OnceLock<PathBuf> = OnceLock::new();
+        HELPER
+            .get_or_init(|| {
+                let dir = env::temp_dir().join(format!(
+                    "biliyt_app_win_helper_{}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&dir).expect("create win helper build dir");
+                let src_path = dir.join("win_playback_helper.rs");
+                let exe_path = dir.join("win_playback_helper.exe");
+
+                fs::write(&src_path, HELPER_SRC).expect("write win_playback_helper.rs");
+                let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+                let out = Command::new(rustc)
+                    .arg("--edition=2021")
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&exe_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .expect("run rustc to compile win_playback_helper");
+                assert!(
+                    out.status.success(),
+                    "rustc failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                exe_path
+            })
+            .as_path()
+    }
+
+    fn write_fake_exe_with_config(
+        dir: &Path,
+        exe_name: &str,
+        argv_log: Option<&Path>,
+        exit_code: i32,
+        stderr_msg: &str,
+        stdout_text: &str,
+        stdout_file: Option<&Path>,
+    ) -> PathBuf {
+        let helper = win_helper_exe();
+        let exe_path = dir.join(exe_name);
+        fs::copy(helper, &exe_path).unwrap_or_else(|e| {
+            panic!(
+                "copy fake helper {} -> {}: {e}",
+                helper.display(),
+                exe_path.display()
+            )
+        });
+
+        let mut cfg_name = exe_path
+            .file_name()
+            .expect("fake exe must have file name")
+            .to_os_string();
+        cfg_name.push(".fake.json");
+        let cfg_path = exe_path.with_file_name(cfg_name);
+
+        let cfg = serde_json::json!({
+            "argv_log": argv_log
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "record_argv": argv_log.is_some(),
+            "exit_code": exit_code,
+            "stderr": stderr_msg,
+            "stdout": stdout_text,
+            "stdout_file": stdout_file
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+        fs::write(&cfg_path, cfg.to_string()).expect("write fake helper config");
+        exe_path
+    }
+
+    pub(super) fn write_fake_mpv(
+        dir: &Path,
+        argv_log: &Path,
+        exit_code: i32,
+        stderr_msg: &str,
+    ) -> PathBuf {
+        write_fake_exe_with_config(dir, "fake-mpv.exe", Some(argv_log), exit_code, stderr_msg, "", None)
+    }
+
+    pub(super) fn write_fake_ytdlp(dir: &Path, stdout_json: &str) -> PathBuf {
+        write_fake_exe_with_config(dir, "fake-ytdlp.exe", None, 0, "", stdout_json, None)
+    }
+}
+
+#[cfg(windows)]
+use win_helper::{write_fake_mpv, write_fake_ytdlp};
+
+#[cfg(windows)]
+const ARGV_READY_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
+const ARGV_READY_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn event_timeout(unix_default: Duration) -> Duration {
+    if cfg!(windows) {
+        unix_default.max(Duration::from_secs(10))
+    } else {
+        unix_default
+    }
+}
+
 fn read_argv_when_ready(log: &Path) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ARGV_READY_TIMEOUT;
     loop {
         if let Ok(text) = fs::read_to_string(log) {
             let lines: Vec<String> = text.lines().map(String::from).collect();
@@ -378,7 +805,7 @@ struct FakeProcessGuard {
 
 impl ProcessGuard for FakeProcessGuard {
     fn path_case_sensitive(&self) -> bool {
-        true
+        cfg!(not(windows))
     }
 
     fn list_candidate_processes(&self) -> PlatformResult<Vec<ProcessInfo>> {
@@ -408,8 +835,10 @@ impl MediaPause for FakeMediaPause {
     }
 }
 
+#[cfg(unix)]
 struct FakeSystemProxy(Option<String>);
 
+#[cfg(unix)]
 impl SystemProxy for FakeSystemProxy {
     fn raw_system_proxy(&self) -> PlatformResult<Option<String>> {
         Ok(self.0.clone())
@@ -506,7 +935,7 @@ fn bili_bv_full_flow_redlines_history_and_missing_backend_skip_once() {
         "--http-header-fields=Referer: https://www.bilibili.com,Cookie: SESSDATA={fake_sess}"
     ))));
 
-    let events = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+    let events = collect_events_until(&rx, event_timeout(Duration::from_secs(2)), |evs| {
         evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
     });
     let hist = events
@@ -550,7 +979,7 @@ fn bili_bv_full_flow_redlines_history_and_missing_backend_skip_once() {
         },
         &tx,
     );
-    let events2 = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+    let events2 = collect_events_until(&rx, event_timeout(Duration::from_secs(2)), |evs| {
         evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
     });
     let skip_count2 = events2
@@ -584,6 +1013,7 @@ fn bili_bv_full_flow_redlines_history_and_missing_backend_skip_once() {
     assert_eq!(nav_count2, 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn bili_unlogged_and_api_auth_error_emit_clear_messages() {
     let tmp = TempDir::new("bili-auth");
@@ -642,6 +1072,7 @@ fn bili_unlogged_and_api_auth_error_emit_clear_messages() {
         .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("重新登录"))));
 }
 
+#[cfg(unix)]
 #[test]
 fn bangumi_ep_uses_pgc_api_and_dev_logger_controls_log_file() {
     let tmp = TempDir::new("pgc");
@@ -681,7 +1112,7 @@ fn bangumi_ep_uses_pgc_api_and_dev_logger_controls_log_file() {
         .any(|p| p.starts_with("/pgc/player/web/playurl")));
     assert!(!paths.iter().any(|p| p.starts_with("/x/player/wbi/playurl")));
 
-    let events = collect_events_until(&rx, Duration::from_secs(2), |evs| {
+    let events = collect_events_until(&rx, event_timeout(Duration::from_secs(2)), |evs| {
         evs.iter().any(|e| matches!(e, EngineEvent::History(_)))
     });
     assert!(events.iter().any(
@@ -689,6 +1120,7 @@ fn bangumi_ep_uses_pgc_api_and_dev_logger_controls_log_file() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn youtube_direct_throttle_cache_reuse_and_botcheck_fallback() {
     let tmp = TempDir::new("yt");
@@ -913,7 +1345,7 @@ fn early_exit_is_reported_to_gui_log() {
         &tx,
     );
 
-    let events = collect_events_until(&rx, Duration::from_secs(3), |evs| {
+    let events = collect_events_until(&rx, event_timeout(Duration::from_secs(3)), |evs| {
         evs.iter()
             .any(|e| matches!(e, EngineEvent::Log(s) if s.contains("早期退出")))
     });
@@ -929,7 +1361,11 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
     let fake_mpv = write_fake_mpv(tmp.path(), &argv_log, 0, "");
     let srv = spawn_bili_mock_server();
 
-    let ipc = Arc::new(FakeMpvIpc::new("/tmp/fake-bili-ipc.sock", false));
+    #[cfg(windows)]
+    let fake_ipc_endpoint = r"\\.\pipe\fake-bili-ipc";
+    #[cfg(not(windows))]
+    let fake_ipc_endpoint = "/tmp/fake-bili-ipc.sock";
+    let ipc = Arc::new(FakeMpvIpc::new(fake_ipc_endpoint, false));
     let guard = Arc::new(FakeProcessGuard {
         list_calls: AtomicUsize::new(0),
     });
@@ -942,10 +1378,9 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
         ..PlatformBundle::unavailable()
     };
 
-    let ytdlp_ok = tmp.path().join("yt-dlp-ep.sh");
-    write_executable(
-        &ytdlp_ok,
-        "#!/bin/sh\necho '{\"title\":\"YT Clear\",\"formats\":[{\"format_id\":\"18\",\"url\":\"https://cdn.local/yt.mp4\",\"protocol\":\"https\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a.40.2\",\"width\":640,\"height\":360,\"fps\":30,\"tbr\":600}]}'\n",
+    let ytdlp_ok = write_fake_ytdlp(
+        tmp.path(),
+        r#"{"title":"YT Clear","formats":[{"format_id":"18","url":"https://cdn.local/yt.mp4","protocol":"https","vcodec":"avc1","acodec":"mp4a.40.2","width":640,"height":360,"fps":30,"tbr":600}]}"#,
     );
 
     let mut cfg = make_base_config(&tmp, bundle, &fake_mpv, DevLogger::disabled());
@@ -972,7 +1407,7 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
     assert_eq!(snap_bv.index, 1);
     assert!(media_pause.0.load(Ordering::Acquire));
     assert!(ipc.probe_calls.load(Ordering::Relaxed) >= 2);
-    let evs = collect_events_until(&rx, Duration::from_secs(2), |e| {
+    let evs = collect_events_until(&rx, event_timeout(Duration::from_secs(2)), |e| {
         e.iter()
             .any(|x| matches!(x, EngineEvent::Log(s) if s.contains("没能建立")))
     });
@@ -1020,6 +1455,7 @@ fn md_and_youtube_clear_episode_state_and_backends_are_invoked() {
     assert!(snap_yt.gen > snap_bv2.gen);
 }
 
+#[cfg(unix)]
 #[test]
 fn bili_playurl_failure_keeps_episode_state_empty_and_no_loaded_event() {
     let tmp = TempDir::new("playurl-fail-ep");
