@@ -184,6 +184,9 @@ pub fn parse_season_first(j: &Value) -> Result<(String, i64, String), ApiError> 
     ep_tuple_unconditional(&season, ep)
 }
 
+/// `parse_media_first` 在 media 响应不含剧集时返回的错误文案。
+pub const MEDIA_NO_EPISODES_ERR: &str = "该媒体页下没有剧集";
+
 /// pgc/review/user?media_id= → 第一集（media.episodes 优先，兜底 result.episodes）。
 /// 对齐 Python `resolve_md` 现版行为：即使 `media_title` 为空也拼接 `" - <ep_title>"`。
 pub fn parse_media_first(j: &Value) -> Result<(String, i64, String), ApiError> {
@@ -203,8 +206,15 @@ pub fn parse_media_first(j: &Value) -> Result<(String, i64, String), ApiError> {
         .unwrap_or_default();
     let ep = eps
         .first()
-        .ok_or_else(|| ApiError::new(-1, "该媒体页下没有剧集"))?;
+        .ok_or_else(|| ApiError::new(-1, MEDIA_NO_EPISODES_ERR))?;
     ep_tuple_unconditional(&title, ep)
+}
+
+/// 从 `pgc/review/user?media_id=` 响应提取 `result.media.season_id`（正整数，沿用 `i()` 兼容数字字符串）。
+/// 缺失、非正数或类型非法时返回 `None`。
+pub fn parse_media_season_id(j: &Value) -> Option<i64> {
+    let media = j.get("result").and_then(|r| r.get("media"))?;
+    i(media.get("season_id")).filter(|&id| id > 0)
 }
 
 /// 剧集列表：BV 分 P（view 响应）。
@@ -465,7 +475,50 @@ mod tests {
             ("BV9".into(), 90, "电影 - 正片".into())
         );
         let empty = json!({"code":0,"result":{"media":{"title":"x","episodes":[]}}});
-        assert!(parse_media_first(&empty).is_err());
+        assert_eq!(
+            parse_media_first(&empty).unwrap_err().message,
+            MEDIA_NO_EPISODES_ERR
+        );
+    }
+
+    #[test]
+    fn media_season_id_present_missing_and_invalid_types() {
+        // 正常整数 / 数字字符串
+        assert_eq!(
+            parse_media_season_id(&json!({"code":0,"result":{"media":{"season_id":28747}}})),
+            Some(28747)
+        );
+        assert_eq!(
+            parse_media_season_id(&json!({"code":0,"result":{"media":{"season_id":"41438"}}})),
+            Some(41438)
+        );
+
+        // 缺失路径
+        assert_eq!(parse_media_season_id(&json!({"code":0})), None);
+        assert_eq!(parse_media_season_id(&json!({"code":0,"result":{}})), None);
+        assert_eq!(
+            parse_media_season_id(&json!({"code":0,"result":{"media":{}}})),
+            None
+        );
+
+        // 非正数与非法类型
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(null),
+            json!(""),
+            json!("not-a-number"),
+            json!(28747.5),
+            json!(true),
+            json!([28747]),
+            json!({"id": 28747}),
+        ] {
+            assert_eq!(
+                parse_media_season_id(&json!({"code":0,"result":{"media":{"season_id":bad}}})),
+                None,
+                "expected None for season_id={bad}"
+            );
+        }
     }
 
     #[test]

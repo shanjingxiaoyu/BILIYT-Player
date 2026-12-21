@@ -7,9 +7,9 @@
 
 use crate::http_util::{build_direct_client, is_timeout_error, read_text_response};
 use biliyt_core::api::{
-    parse_episode_list_bili, parse_episode_list_season, parse_media_first, parse_nav,
-    parse_playurl_data, parse_playurl_pgc, parse_season_episode, parse_season_first,
-    parse_view_cid_title, ApiError,
+    parse_episode_list_bili, parse_episode_list_season, parse_media_first, parse_media_season_id,
+    parse_nav, parse_playurl_data, parse_playurl_pgc, parse_season_episode, parse_season_first,
+    parse_view_cid_title, ApiError, MEDIA_NO_EPISODES_ERR,
 };
 use biliyt_core::episode::Episode;
 use biliyt_core::mpv::{REFERER, UA};
@@ -221,13 +221,24 @@ impl BiliClient {
     }
 
     /// `/pgc/review/user?media_id=...` → `(bvid, cid, full_title)`。
+    /// 若媒体响应不含剧集但带有 `result.media.season_id`，则兜底查询 season 接口取第一集。
     pub fn resolve_md(
         &self,
         sessdata: &str,
         md_id: i64,
     ) -> Result<(String, i64, String), BiliNetError> {
         let j = self.get_json(&format!("/pgc/review/user?media_id={md_id}"), sessdata, false)?;
-        Ok(parse_media_first(&j)?)
+        match parse_media_first(&j) {
+            Ok(ep) => Ok(ep),
+            Err(err) if err.message == MEDIA_NO_EPISODES_ERR => {
+                if let Some(season_id) = parse_media_season_id(&j) {
+                    self.resolve_ss(sessdata, season_id)
+                } else {
+                    Err(err.into())
+                }
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// `/x/web-interface/view?bvid=...` → `(cid, title)`。

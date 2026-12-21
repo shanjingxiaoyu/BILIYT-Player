@@ -395,3 +395,96 @@ fn bili_client_resolve_pgc_episode_lists_and_playurl_pgc() {
     assert_eq!(pgc["durl"][0]["url"], "https://cdn.example/pgc.mp4");
     h.join().unwrap();
 }
+
+#[test]
+fn bili_client_resolve_md_falls_back_to_season() {
+    let (base, h) = spawn_scripted_server(2, |idx, req, mut s| {
+        let body = match idx {
+            0 => {
+                assert!(req.starts_with("GET /pgc/review/user?media_id=28223043 "));
+                r#"{"code":0,"result":{"media":{"title":"凡人修仙传","season_id":28747,"new_ep":{"id":3854829}}}}"#
+            }
+            _ => {
+                assert!(req.starts_with("GET /pgc/view/web/season?season_id=28747 "));
+                r#"{"code":0,"result":{"season_title":"凡人修仙传","episodes":[{"id":1,"bvid":"BV1fanren","cid":777,"long_title":"凡人风起天南"}]}}"#
+            }
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+
+    let client = BiliClient::new(BiliClientConfig {
+        base_url: base,
+        timeout: Duration::from_secs(3),
+        playurl_timeout: Duration::from_secs(3),
+        timeout_retries: 0,
+    })
+    .unwrap();
+
+    assert_eq!(
+        client.resolve_md("FAKE_SESS_MD", 28223043).unwrap(),
+        ("BV1fanren".into(), 777, "凡人修仙传 - 凡人风起天南".into())
+    );
+    h.join().unwrap();
+}
+
+#[test]
+fn bili_client_resolve_md_no_episodes_no_season_returns_original_error() {
+    let (base, h) = spawn_one_shot_server(|req, mut s| {
+        assert!(req.starts_with("GET /pgc/review/user?media_id=999 "));
+        let body = r#"{"code":0,"result":{"media":{"title":"空媒体"}}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+
+    let client = BiliClient::new(BiliClientConfig {
+        base_url: base,
+        timeout: Duration::from_secs(3),
+        playurl_timeout: Duration::from_secs(3),
+        timeout_retries: 0,
+    })
+    .unwrap();
+
+    let err = client.resolve_md("FAKE_SESS_MD", 999).unwrap_err();
+    h.join().unwrap();
+    assert!(
+        matches!(err, BiliNetError::Api(ref e) if e.message == "该媒体页下没有剧集"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn bili_client_resolve_md_with_episodes_skips_season() {
+    let (base, h) = spawn_one_shot_server(|req, mut s| {
+        assert!(req.starts_with("GET /pgc/review/user?media_id=303 "));
+        let body = r#"{"code":0,"result":{"media":{"title":"媒体","season_id":28747,"episodes":[{"bvid":"BV1md","cid":33,"long_title":"正片"}]}}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+
+    let client = BiliClient::new(BiliClientConfig {
+        base_url: base,
+        timeout: Duration::from_secs(3),
+        playurl_timeout: Duration::from_secs(3),
+        timeout_retries: 0,
+    })
+    .unwrap();
+
+    assert_eq!(
+        client.resolve_md("FAKE_SESS_MD", 303).unwrap(),
+        ("BV1md".into(), 33, "媒体 - 正片".into())
+    );
+    h.join().unwrap();
+}
