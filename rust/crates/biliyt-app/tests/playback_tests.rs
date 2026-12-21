@@ -28,8 +28,10 @@ use biliyt_core::link::{LinkKind, MatchedLink};
 use biliyt_core::yt::DeviceProfile;
 use biliyt_platform::{
     Clock, CoordinatorTimeouts, HardwareProbeReport, MediaPause, MpvCommand, MpvEventRead,
-    MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata, SystemProxy,
+    MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata,
 };
+#[cfg(unix)]
+use biliyt_platform::SystemProxy;
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
