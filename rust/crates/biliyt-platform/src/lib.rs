@@ -42,3 +42,13 @@ pub use traits::{
     DEFAULT_DISPLAY_HEIGHT, DEFAULT_DISPLAY_REFRESH_HZ, DEFAULT_DISPLAY_WIDTH,
     DEFAULT_PROXY_PROBE_TIMEOUT,
 };
+
+#[cfg(windows)]
+pub mod win;
+
+#[cfg(windows)]
+pub use win::{
+    config_dir, credential_store, default_mpv_ipc, WindowsClipboard, WindowsDepChecker,
+    WindowsHardwareProbe, WindowsMediaPause, WindowsMpvIpc, WindowsProcessGuard,
+    WindowsProtocolRegistrar, WindowsSingleInstance, WindowsSystemProxy,
+};
