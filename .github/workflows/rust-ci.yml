@@ -44,7 +44,8 @@ jobs:
             libegl-dev \
             mpv \
             ffmpeg \
-            xvfb
+            xvfb \
+            python3-tk
 
       - name: Install Rust toolchain (stable + clippy)
         uses: dtolnay/rust-toolchain@stable
