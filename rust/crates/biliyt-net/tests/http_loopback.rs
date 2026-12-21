@@ -89,7 +89,10 @@ fn yt_probe_206_403_416_500_chunked_and_cache() {
 
     // 1) 206 Partial Content (chunked body) -> NotThrottled + cached false
     let (base_206, h1) = spawn_one_shot_server(|req, mut s| {
-        assert!(req.contains("range: bytes=5242880-6291455") || req.contains("Range: bytes=5242880-6291455"));
+        assert!(
+            req.contains("range: bytes=5242880-6291455")
+                || req.contains("Range: bytes=5242880-6291455")
+        );
         let resp = "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ndata\r\n0\r\n\r\n";
         let _ = s.write_all(resp.as_bytes());
     });
@@ -110,7 +113,8 @@ fn yt_probe_206_403_416_500_chunked_and_cache() {
     // 2) 416 / 500 -> Inconclusive + MUST NOT overwrite or write cache
     for code in [416u16, 500u16] {
         let (base, h) = spawn_one_shot_server(move |_, mut s| {
-            let resp = format!("HTTP/1.1 {code} Err\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let resp =
+                format!("HTTP/1.1 {code} Err\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = s.write_all(resp.as_bytes());
         });
         let mut r = range.clone();
@@ -125,7 +129,8 @@ fn yt_probe_206_403_416_500_chunked_and_cache() {
 
     // 3) 403 -> Throttled + cached true
     let (base_403, h3) = spawn_one_shot_server(|_, mut s| {
-        let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = s
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     });
     let mut r3 = range;
     r3.url = format!("{base_403}/video");
@@ -144,7 +149,8 @@ fn yt_probe_timeout_returns_zero_and_skips_cache() {
         thread::sleep(Duration::from_millis(450));
     });
     let client = YtProbeClient::direct(Duration::from_millis(120)).unwrap();
-    let range = plan_probe_range(Some(&format!("{base}/slow")), Some(8 * 1024 * 1024), None).unwrap();
+    let range =
+        plan_probe_range(Some(&format!("{base}/slow")), Some(8 * 1024 * 1024), None).unwrap();
     let mut cache = ThrottleCache::new();
     let key = ProxyKey::new(None, None);
     let (st, dec) = client.probe_and_record(&mut cache, key.clone(), &range, &[], 10.0);
@@ -164,11 +170,18 @@ fn yt_probe_explicit_proxy_routes_via_http_proxy() {
         if req.contains("http://mock-cdn.invalid/v") {
             flag.fetch_add(1, Ordering::SeqCst);
         }
-        let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = s.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
     });
 
     let client = YtProbeClient::with_proxy(proxy_url, Duration::from_secs(3)).unwrap();
-    let range = plan_probe_range(Some("http://mock-cdn.invalid/v"), Some(6 * 1024 * 1024), None).unwrap();
+    let range = plan_probe_range(
+        Some("http://mock-cdn.invalid/v"),
+        Some(6 * 1024 * 1024),
+        None,
+    )
+    .unwrap();
     let status = client.probe_range(
         &range,
         &[
@@ -186,7 +199,10 @@ fn bili_client_chunked_wbi_headers_and_redaction() {
     let dummy_sess = "FAKE_SESSDATA_DO_NOT_USE_123%2C456";
     let (base, h) = spawn_scripted_server(2, move |idx, req, mut s| {
         let low = req.to_ascii_lowercase();
-        assert!(low.contains(&format!("cookie: sessdata={}", dummy_sess.to_ascii_lowercase())));
+        assert!(low.contains(&format!(
+            "cookie: sessdata={}",
+            dummy_sess.to_ascii_lowercase()
+        )));
         assert!(low.contains("referer: https://www.bilibili.com"));
         if idx == 0 {
             assert!(req.starts_with("GET /x/web-interface/nav "));
@@ -305,7 +321,9 @@ fn bili_client_http_500_nav_invalid_and_timeout_retry() {
         timeout_retries: 1,
     })
     .unwrap();
-    let (cid, title) = client_retry.get_cid_and_title("FAKE_SESS", "BV1x", 1).unwrap();
+    let (cid, title) = client_retry
+        .get_cid_and_title("FAKE_SESS", "BV1x", 1)
+        .unwrap();
     assert_eq!((cid, title.as_str()), (42, "Test"));
     hretry.join().unwrap();
 
@@ -383,7 +401,13 @@ fn bili_client_resolve_pgc_episode_lists_and_playurl_pgc() {
         client.resolve_md(dummy_sess, 303).unwrap(),
         ("BV1md".into(), 33, "媒体 - 正片".into())
     );
-    assert_eq!(client.fetch_episode_list_bili(dummy_sess, "BV1multi").unwrap().len(), 2);
+    assert_eq!(
+        client
+            .fetch_episode_list_bili(dummy_sess, "BV1multi")
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(
         client
             .fetch_episode_list_season(dummy_sess, false, 202)

@@ -89,7 +89,8 @@ impl BiliQrTransport {
                             return Err(format!("扫码网络请求失败: {e}"));
                         }
                     };
-                    if !body.is_empty() && serde_json::from_str::<serde_json::Value>(&body).is_ok() {
+                    if !body.is_empty() && serde_json::from_str::<serde_json::Value>(&body).is_ok()
+                    {
                         return Ok((format_set_cookie_headers(&headers), body));
                     }
                     if !(200..300).contains(&status) {

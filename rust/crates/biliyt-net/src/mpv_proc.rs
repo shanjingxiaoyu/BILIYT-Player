@@ -9,8 +9,7 @@
 //!   并在退出时复用 `biliyt_core::mpv::format_early_exit_report` 生成早期报错摘要。
 
 use biliyt_core::mpv::{
-    format_early_exit_report, is_mpv_progress_line, EarlyExitReport, MpvLaunch,
-    MPV_OUTPUT_TAIL_MAX,
+    format_early_exit_report, is_mpv_progress_line, EarlyExitReport, MpvLaunch, MPV_OUTPUT_TAIL_MAX,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -79,7 +78,10 @@ impl MpvProcess {
         Self::spawn_raw_cmd_inner(cmd_args, false)
     }
 
-    fn spawn_raw_cmd_inner(cmd_args: &[String], allow_log_file: bool) -> Result<Self, MpvSpawnError> {
+    fn spawn_raw_cmd_inner(
+        cmd_args: &[String],
+        allow_log_file: bool,
+    ) -> Result<Self, MpvSpawnError> {
         let Some((program, args)) = cmd_args.split_first() else {
             return Err(MpvSpawnError("命令行不能为空".into()));
         };
@@ -228,7 +230,8 @@ mod tests {
 
     #[test]
     fn drain_pipe_splits_cr_lf_and_filters_progress() {
-        let input = b"Playing: test.mp4\nAV: 00:00:01 / 00:00:05\rV: 00:00:02\r\n   \r\nERROR: boom\r";
+        let input =
+            b"Playing: test.mp4\nAV: 00:00:01 / 00:00:05\rV: 00:00:02\r\n   \r\nERROR: boom\r";
         let tail = Mutex::new(VecDeque::with_capacity(MPV_OUTPUT_TAIL_MAX));
         drain_pipe(Cursor::new(input), &tail);
         let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();

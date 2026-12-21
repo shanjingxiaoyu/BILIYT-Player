@@ -119,7 +119,12 @@ impl BiliClient {
         Self::new(BiliClientConfig::default())
     }
 
-    fn get_json(&self, path_and_query: &str, sessdata: &str, use_playurl_timeout: bool) -> Result<Value, BiliNetError> {
+    fn get_json(
+        &self,
+        path_and_query: &str,
+        sessdata: &str,
+        use_playurl_timeout: bool,
+    ) -> Result<Value, BiliNetError> {
         let url = if path_and_query.starts_with('/') {
             format!("{}{}", self.base_url, path_and_query)
         } else {
@@ -202,7 +207,11 @@ impl BiliClient {
         sessdata: &str,
         ep_id: i64,
     ) -> Result<(String, i64, String), BiliNetError> {
-        let j = self.get_json(&format!("/pgc/view/web/season?ep_id={ep_id}"), sessdata, false)?;
+        let j = self.get_json(
+            &format!("/pgc/view/web/season?ep_id={ep_id}"),
+            sessdata,
+            false,
+        )?;
         Ok(parse_season_episode(&j, ep_id)?)
     }
 
@@ -227,7 +236,11 @@ impl BiliClient {
         sessdata: &str,
         md_id: i64,
     ) -> Result<(String, i64, String), BiliNetError> {
-        let j = self.get_json(&format!("/pgc/review/user?media_id={md_id}"), sessdata, false)?;
+        let j = self.get_json(
+            &format!("/pgc/review/user?media_id={md_id}"),
+            sessdata,
+            false,
+        )?;
         match parse_media_first(&j) {
             Ok(ep) => Ok(ep),
             Err(err) if err.message == MEDIA_NO_EPISODES_ERR => {

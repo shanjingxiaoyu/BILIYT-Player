@@ -26,12 +26,12 @@ use biliyt_app::platform_bundle::PlatformBundle;
 use biliyt_app::playback::{PlaybackConfig, RealPlaybackEngine};
 use biliyt_core::link::{LinkKind, MatchedLink};
 use biliyt_core::yt::DeviceProfile;
+#[cfg(unix)]
+use biliyt_platform::SystemProxy;
 use biliyt_platform::{
     Clock, CoordinatorTimeouts, HardwareProbeReport, MediaPause, MpvCommand, MpvEventRead,
     MpvEventStream, MpvIpc, PlatformResult, ProcessGuard, ProcessInfo, Sessdata,
 };
-#[cfg(unix)]
-use biliyt_platform::SystemProxy;
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -421,10 +421,8 @@ fn main() {
         static HELPER: OnceLock<PathBuf> = OnceLock::new();
         HELPER
             .get_or_init(|| {
-                let dir = env::temp_dir().join(format!(
-                    "biliyt_app_win_helper_{}",
-                    std::process::id()
-                ));
+                let dir =
+                    env::temp_dir().join(format!("biliyt_app_win_helper_{}", std::process::id()));
                 fs::create_dir_all(&dir).expect("create win helper build dir");
                 let src_path = dir.join("win_playback_helper.rs");
                 let exe_path = dir.join("win_playback_helper.exe");
@@ -497,7 +495,15 @@ fn main() {
         exit_code: i32,
         stderr_msg: &str,
     ) -> PathBuf {
-        write_fake_exe_with_config(dir, "fake-mpv.exe", Some(argv_log), exit_code, stderr_msg, "", None)
+        write_fake_exe_with_config(
+            dir,
+            "fake-mpv.exe",
+            Some(argv_log),
+            exit_code,
+            stderr_msg,
+            "",
+            None,
+        )
     }
 
     pub(super) fn write_fake_ytdlp(dir: &Path, stdout_json: &str) -> PathBuf {

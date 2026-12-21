@@ -20,9 +20,7 @@ pub(crate) fn build_proxied_client(
     proxy: Option<&str>,
     timeout: Duration,
 ) -> Result<Client, reqwest::Error> {
-    let builder = Client::builder()
-        .timeout(timeout)
-        .connect_timeout(timeout);
+    let builder = Client::builder().timeout(timeout).connect_timeout(timeout);
     match proxy.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => builder.proxy(Proxy::all(url)?).build(),
         None => builder.no_proxy().build(),
@@ -88,7 +86,9 @@ pub(crate) fn append_sanitized_headers(
 }
 
 /// 读取阻塞响应全部文本，确保在请求生命周期内完成错误分类。
-pub(crate) fn read_text_response(resp: Response) -> Result<(u16, HeaderMap, String), reqwest::Error> {
+pub(crate) fn read_text_response(
+    resp: Response,
+) -> Result<(u16, HeaderMap, String), reqwest::Error> {
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text()?;
@@ -115,15 +115,24 @@ mod tests {
         );
         assert!(!map.contains_key("host"));
         assert!(!map.contains_key("range"));
-        assert_eq!(map.get("user-agent").unwrap().to_str().unwrap(), "UAInjected");
+        assert_eq!(
+            map.get("user-agent").unwrap().to_str().unwrap(),
+            "UAInjected"
+        );
         assert_eq!(map.get("x-custom").unwrap().to_str().unwrap(), "val");
     }
 
     #[test]
     fn format_set_cookie_headers_preserves_multiple_cookies() {
         let mut map = HeaderMap::new();
-        map.append(SET_COOKIE, HeaderValue::from_static("buvid3=FAKE_B3; Path=/"));
-        map.append(SET_COOKIE, HeaderValue::from_static("SESSDATA=FAKE_SD; Path=/"));
+        map.append(
+            SET_COOKIE,
+            HeaderValue::from_static("buvid3=FAKE_B3; Path=/"),
+        );
+        map.append(
+            SET_COOKIE,
+            HeaderValue::from_static("SESSDATA=FAKE_SD; Path=/"),
+        );
         let txt = format_set_cookie_headers(&map);
         assert!(txt.contains("Set-Cookie: buvid3=FAKE_B3; Path=/\r\n"));
         assert!(txt.contains("Set-Cookie: SESSDATA=FAKE_SD; Path=/\r\n"));

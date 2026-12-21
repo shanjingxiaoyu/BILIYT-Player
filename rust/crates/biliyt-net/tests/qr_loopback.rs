@@ -60,7 +60,10 @@ fn qr_login_full_lifecycle_with_buvid3_and_set_cookie() {
             }
             1 => {
                 assert!(req.contains("qrcode_key=FAKE_KEY_1"));
-                assert!(low.contains(&format!("cookie: buvid3={}", dummy_buvid.to_ascii_lowercase())));
+                assert!(low.contains(&format!(
+                    "cookie: buvid3={}",
+                    dummy_buvid.to_ascii_lowercase()
+                )));
                 let body = r#"{"code":0,"data":{"code":86101,"message":"未扫码"}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -113,7 +116,8 @@ fn qr_login_url_fallback_expired_and_http_error() {
     let dummy_url_sess = "FAKE_URL_SESS_777";
     let (base, h) = spawn_qr_server(4, move |idx, _, mut s| match idx {
         0 | 2 => {
-            let body = r#"{"code":0,"data":{"url":"https://passport.test/qr?k=K2","qrcode_key":"K2"}}"#;
+            let body =
+                r#"{"code":0,"data":{"url":"https://passport.test/qr?k=K2","qrcode_key":"K2"}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -164,7 +168,9 @@ fn qr_login_url_fallback_expired_and_http_error() {
 
     // HTTP 500 -> Err
     let (base_err, herr) = spawn_qr_server(1, |_, _, mut s| {
-        let _ = s.write_all(b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = s.write_all(
+            b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
     });
     let mut qr3 = QrLogin::new(
         BiliQrTransport::new(BiliQrConfig {
