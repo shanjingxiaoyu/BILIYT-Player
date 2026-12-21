@@ -38,7 +38,7 @@ pub fn apply_max_height_override(profile: &mut DeviceProfile, max_height: u32) {
 /// 探测当前设备，探不到时如实说明并使用默认 `(1920, 1080, 60)` + `[]`（`display_is_fallback = true`）。
 ///
 /// - Linux 走 `biliyt_platform::linux::LinuxHardwareProbe`（Wayland 跳 xrandr、DRM 确定性选屏、PCI sysfs 兜底）；
-/// - Windows 保留降级口径（原生探测归 Windows 后端分支）；
+/// - Windows 走 `biliyt_platform::win::WindowsHardwareProbe`（完整 `DEVMODEW` 显示器探测 + 注册表显示适配器类 GPU 枚举）；
 /// - 其它平台（如 macOS）保留默认回退画像。
 pub fn probe_device(force_fallback: bool) -> HardwareProbeReport {
     if force_fallback {
@@ -67,18 +67,10 @@ pub fn probe_device(force_fallback: bool) -> HardwareProbeReport {
 
     #[cfg(windows)]
     {
-        // Windows 硬件枚举（EnumDisplaySettings / 注册表 GPU）留待 Windows 后端合流，此处保持降级口径。
-        HardwareProbeReport {
-            profile: DeviceProfile::from_hardware(
-                DEFAULT_WIDTH,
-                DEFAULT_HEIGHT,
-                DEFAULT_REFRESH_HZ,
-                Vec::new(),
-            ),
-            display_source: "未实现（Windows 探测留待 T10）".into(),
-            gpu_source: "未实现（Windows 探测留待 T10）".into(),
-            display_is_fallback: true,
-            notes: vec!["Windows 平台设备探测尚未接入（T10），当前使用 core 默认画像。".into()],
+        let probe = biliyt_platform::win::WindowsHardwareProbe::new();
+        match probe.probe(false) {
+            Ok(report) => report,
+            Err(err) => HardwareProbeReport::fallback(err.to_string()),
         }
     }
 
@@ -102,7 +94,7 @@ pub fn probe_device(force_fallback: bool) -> HardwareProbeReport {
 /// 按统一优先级解析设备画像：
 /// 1. 显式覆盖（测试/调用方注入）；
 /// 2. 注入的 `HardwareProbe` 后端（失败时回调 `on_backend_error` 并回退默认画像）；
-/// 3. 默认探测 [`probe_device`]（Linux 走 `LinuxHardwareProbe`，其余平台回退）。
+/// 3. 默认探测 [`probe_device`]（Linux 走 `LinuxHardwareProbe`，Windows 走 `WindowsHardwareProbe`，其余平台回退）。
 pub fn resolve_device_probe(
     override_report: Option<&HardwareProbeReport>,
     injected_backend: Option<&dyn HardwareProbe>,

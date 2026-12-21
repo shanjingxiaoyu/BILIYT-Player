@@ -5,7 +5,8 @@
 //! 负责参数解析（`--register-protocol` / `--unregister-protocol` / `biliyt://`）、
 //! 单实例守卫抢占/热唤起转发，然后装配平台后端并启动 egui 主窗口：
 //! - Linux 下组装完整 [`biliyt_platform::linux::LinuxPlatform`] 后端集合（失败时记日志并降级）；
-//! - 其它平台暂保持 [`PlatformBundle::unavailable`]（Windows 后端在独立分支接入）。
+//! - Windows 下组装完整 `biliyt_platform::win` 后端集合（10 项原生/通用能力 + 默认配置目录，其中 `mpv_ipc` 尊重 `BILIYT_IPC_PATH`）；
+//! - 其它平台暂保持 [`PlatformBundle::unavailable`]。
 //!
 //! Windows Release 子系统取舍：
 //! - 启用 `windows_subsystem = "windows"` 避免双击弹出黑框（对齐 legacy PyInstaller `--windowed`）；
@@ -58,7 +59,31 @@ fn build_platform_bundle() -> (PlatformBundle, Option<String>) {
         (bundle, None)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use biliyt_platform::win::{
+            config_dir, credential_store, default_mpv_ipc, WindowsClipboard, WindowsDepChecker,
+            WindowsHardwareProbe, WindowsMediaPause, WindowsProcessGuard, WindowsProtocolRegistrar,
+            WindowsSingleInstance, WindowsSystemProxy,
+        };
+
+        let bundle = PlatformBundle {
+            clipboard: Some(Arc::new(WindowsClipboard::new())),
+            single_instance: Some(Arc::new(WindowsSingleInstance::new())),
+            system_proxy: Some(Arc::new(WindowsSystemProxy::new())),
+            hardware: Some(Arc::new(WindowsHardwareProbe::new())),
+            process_guard: Some(Arc::new(WindowsProcessGuard::new())),
+            mpv_ipc: Some(Arc::new(default_mpv_ipc())),
+            media_pause: Some(Arc::new(WindowsMediaPause::new())),
+            protocol_registrar: Some(Arc::new(WindowsProtocolRegistrar::new())),
+            dep_checker: Some(Arc::new(WindowsDepChecker::new())),
+            credential_store: Some(Arc::new(credential_store())),
+            config_dir: Some(config_dir()),
+        };
+        (bundle, None)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         (PlatformBundle::unavailable(), None)
     }

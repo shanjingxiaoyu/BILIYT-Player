@@ -28,7 +28,12 @@ pub fn can_connect_tcp(host: &str, port: u16) -> bool {
     TcpStream::connect_timeout(&addr, PROXY_TCP_PROBE_TIMEOUT).is_ok()
 }
 
-/// 构造当前平台默认系统代理读取器（Linux 下只读取 `kioslaverc` 路径，绝不调用 `ensure_runtime_dir`）。
+/// 构造当前平台默认系统代理读取器。
+///
+/// - Linux：只绑定 `kioslaverc` 路径，绝不调用 `ensure_runtime_dir`；
+/// - Windows：构造 `biliyt_platform::win::WindowsSystemProxy`（仅存注册表子键名，不立即读注册表；
+///   禁用代理或已有显式/环境变量代理时由 [`resolve_playback_proxy`] 短路跳过读取）；
+/// - 其它平台：返回 `None`。
 pub fn default_system_proxy() -> Option<Arc<dyn SystemProxy>> {
     #[cfg(target_os = "linux")]
     {
@@ -36,7 +41,12 @@ pub fn default_system_proxy() -> Option<Arc<dyn SystemProxy>> {
         let paths = LinuxPaths::from_env();
         Some(Arc::new(LinuxSystemProxy::new(paths.kioslaverc())))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use biliyt_platform::win::WindowsSystemProxy;
+        Some(Arc::new(WindowsSystemProxy::new()))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }

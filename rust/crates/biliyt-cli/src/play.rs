@@ -3,7 +3,7 @@
 //! 保留全部 CLI 语义：
 //! - 未知链接返回退出码 2；缺 mpv/yt-dlp/配置失败返回 1；mpv 非零退出码透传（clamp 1..=255）；
 //! - stdout/stderr 分流与文案逐项保留；
-//! - Linux 接入平台层硬件探测与系统代理（不建运行时目录；禁用代理时不读系统代理）；
+//! - Linux / Windows 接入平台层硬件探测与系统代理（不建运行时目录；禁用代理时不读系统代理）；
 //! - 强制 `LaunchMode::Blocking` 与 `log_file = None`，绝不回显 SESSDATA。
 
 use std::env;
@@ -134,9 +134,7 @@ impl PlaybackSink for CliPlaybackSink {
                 }
                 #[cfg(windows)]
                 if !has_any_proxy {
-                    println!(
-                        "[*] 提示: 未探测到代理（Windows 注册表系统代理读取归 T10），当前直连，可用 --proxy 指定。"
-                    );
+                    println!("[*] 提示: 未探测到代理，当前直连，可用 --proxy 指定。");
                 }
                 #[cfg(not(windows))]
                 let _ = has_any_proxy;
