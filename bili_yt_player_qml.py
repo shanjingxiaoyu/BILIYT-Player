@@ -41,6 +41,7 @@ from PySide6.QtQuickControls2 import QQuickStyle  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 APP_NAME = "BiliYTPlayer"
+APP_VERSION = "4.1.0"
 
 # QML 目录定位：
 #   源码运行 → 脚本同级 ui/
@@ -67,7 +68,7 @@ def _panic_log(exc: BaseException) -> Path:
 def _diag() -> int:
     """--diag：打印所有运行时路径，用于排查打包后文件找不到的问题。"""
     print("=" * 60)
-    print("BiliYTPlayer 诊断")
+    print(f"BiliYTPlayer v{APP_VERSION} 诊断")
     print("=" * 60)
     print(f"frozen       : {getattr(sys, 'frozen', False)}")
     print(f"sys.executable: {sys.executable}")
@@ -77,7 +78,8 @@ def _diag() -> int:
 
     # 关键文件逐个查
     for rel in ("ui/Main.qml", "ui/qmldir", "ui/theme.qml", "ui/euikit/qmldir",
-                "ui/settings/SettingsWindow.qml", "legacy/osc_base.lua"):
+                "ui/settings/SettingsWindow.qml", "ui/settings/SponsorServerPage.qml",
+                "app/servers.v4.json", "legacy/osc_base.lua"):
         p = _RUNTIME_DIR / rel
         print(f"  {rel:42s} exists={p.is_file()}")
 
@@ -121,6 +123,7 @@ def main() -> int:
     # 没有 QApplication 时 QMenu() 会崩在 C++ 侧且无 Python 栈。
     app = QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setApplicationDisplayName("剪贴板直连播放器")
     app.setQuitOnLastWindowClosed(False)   # 最小化到托盘时窗口全隐藏也不能退出
 
@@ -192,7 +195,7 @@ def main() -> int:
     settings_bridge = None
     try:
         from ui.settings_bridge import SettingsBridge
-        settings_bridge = SettingsBridge(bridge.configDir(), log=bridge._log)
+        settings_bridge = SettingsBridge(bridge.configDir(), log=bridge._log, servers=bridge.servers)
         # 同 bridge：保活到进程结束，避免析构阶段 QML 绑定读到 null
         app._dsh_settings_bridge = settings_bridge
         engine.rootContext().setContextProperty("settingsBridge", settings_bridge)
@@ -327,7 +330,9 @@ def main() -> int:
         except Exception:
             pass
 
+    app.aboutToQuit.connect(bridge.servers.close)
     app.aboutToQuit.connect(_cleanup_on_quit)
+    QTimer.singleShot(0, lambda: bridge.servers.set_enabled(bridge.skipEnabled))
 
     return app.exec()
 

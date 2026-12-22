@@ -1,5 +1,15 @@
 # 迁移记录 — tkinter → PySide6 + QML
 
+## v4.1.0 增量更新
+
+- 新版 QML 设置窗口增加第七个页签「跳过服务器」。点击节点卡片会切换到手动模式、回填地址并回到顶部，保存后生效。重测和复制不改变选择。
+- `UiBridge` 与 `SettingsBridge` 共用 `SponsorServers`。社区 v4 清单和测速结果独立缓存，默认每 7 天重测；手动节点失败时只临时回退。
+- 首次升级从 `sponsorblock.conf` 读取旧服务器；旧默认地址迁移为自动模式，自定义 HTTPS 地址保留。后续由 `sponsor_servers.json` 管理。无需清空配置目录。
+- 应用层按 BV 哈希前缀查询，再按 BV 和 CID 精确匹配。保留原分类过滤、Lua 跳过与 OSC 渲染。新版仅适用于 QML 入口。
+- 运行 `python _verify_sponsor_servers.py`、`python _verify_settings.py` 和 `python _verify_integration.py` 检查选服及 7 页联动。打包时需包含 `app/servers.v4.json`。
+
+## 以下为 v4.0 界面迁移记录（历史版本）
+
 > 按 `ui-kit/MIGRATION_PROMPT.md` 执行。分支 `feature/qml-migration`。
 > 后端零改动（`danmaku.py` / `sponsorblock.py` / `subtitle.py` / `mpv_osc.py` /
 > `osc_base.lua` 全部未动），`bili_clipboard_dolby.py` 仅按用户新需求做了画质相关的

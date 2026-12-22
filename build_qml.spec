@@ -41,6 +41,7 @@ _hidden_imports = [
     "app.tray",
     "app.theme",
     "app.single_instance",
+    "app.sponsor_servers",
     "ui",
     "ui.bridge",
     "ui.settings_bridge",
@@ -73,6 +74,7 @@ _add_datas = [
     (str(_root / "legacy" / "osc_base.lua"), "legacy"),
     # 全部 QML（含 euikit 与 settings 子目录）
     (str(_ui), "ui"),
+    (str(_root / "app" / "servers.v4.json"), "app"),
 ]
 
 a = Analysis(
@@ -271,6 +273,7 @@ exe = EXE(
     a.datas,
     [],
     name="BiliYTPlayer",
+    version=str(_root / "config" / "version_info.txt"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

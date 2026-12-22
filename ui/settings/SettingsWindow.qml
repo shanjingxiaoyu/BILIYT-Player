@@ -57,7 +57,7 @@ Window {
     palette.highlightedText: SettingsTheme.dark ? "#1B1B1B" : "#FFFFFF"
 
     readonly property var pageKeys: ["general", "playback", "danmaku",
-                                     "subtitle", "sponsor", "account"]
+                                     "subtitle", "sponsor", "sponsorServers", "account"]
 
     // 每次打开都重读 conf：外部（主窗口开关、手改文件）可能已经变了
     function reload() {
@@ -151,6 +151,12 @@ Window {
                 }
                 NavItem {
                     Layout.fillWidth: true
+                    pageKey: "sponsorServers"; label: "跳过服务器"
+                    current: win.currentKey === "sponsorServers"
+                    onActivated: win.currentKey = "sponsorServers"
+                }
+                NavItem {
+                    Layout.fillWidth: true
                     pageKey: "account"; label: "B站账号"
                     current: win.currentKey === "account"
                     onActivated: win.currentKey = "account"
@@ -193,6 +199,10 @@ Window {
                 onSaved: function(msg) { toast.show(msg) }
             }
             SponsorPage {
+                bridge: win.bridge; meta: win.meta
+                onSaved: function(msg) { toast.show(msg) }
+            }
+            SponsorServerPage {
                 bridge: win.bridge; meta: win.meta
                 onSaved: function(msg) { toast.show(msg) }
             }

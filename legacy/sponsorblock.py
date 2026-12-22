@@ -4,7 +4,7 @@
 sponsorblock.py — BilibiliSponsorBlock 片段查询与跳过载荷构造
 
 职责边界（见 .cursorrules）：
-  - 本模块负责「查什么」：请求 bsbsb.top API、过滤分类、构造 JSON 载荷、落盘 Lua 脚本。
+  - 本模块负责「查什么」：兼容旧接口、过滤分类、构造 JSON 载荷、落盘 Lua 脚本。
   - mpv 的 Lua 脚本负责「怎么跳」：比对 time-pos 并执行 seek。
   - 本模块绝不实现任何 seek / 渲染 / 快捷键逻辑。
 
@@ -180,7 +180,7 @@ _DEFAULT_CONFIG = {
     "notify": True,              # 跳过时显示提示 + 倒计时
     "undo_seconds": 3.0,         # 自动跳过后的撤销窗口
     "min_duration": 1.0,         # 短于此长度的片段忽略（秒）
-    "server": DEFAULT_SERVER,
+    "server": "",  # QML 版使用独立服务器配置；旧版 fetch_segments 自行回退
     "timeout": 2.5,              # 查询超时（秒），必须短，避免拖慢起播
     "report_views": False,       # 是否上报「已跳过」统计
     "debug": False,
@@ -190,7 +190,7 @@ _DEFAULT_CONFIG = {
 _CONFIG_TEMPLATE = """\
 # ==============================================================================
 # BiliYTPlayer — SponsorBlock（广告跳过）配置
-# 数据来源：https://bsbsb.top  （BilibiliSponsorBlock 公共服务器）
+# 数据来源：BilibiliSponsorBlock 社区节点（设置 → 跳过服务器）
 #
 # 建议用 GUI 的「跳过设置」按钮修改本文件，避免格式出错。
 # 改完配置后，播放下一个视频即生效（无需重启）。
@@ -219,8 +219,8 @@ undo_seconds = 3.0
 # 短于该秒数的片段忽略（防止抖动）
 min_duration = 1.0
 
-# API 服务器地址
-server = https://bsbsb.top
+# 旧版兼容字段，仅首次迁移读取。新版服务器选择保存在 sponsor_servers.json。
+server =
 
 # 查询超时（秒）。建议不超过 3，否则会拖慢起播
 timeout = 2.5

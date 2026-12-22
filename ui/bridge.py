@@ -39,6 +39,7 @@ for _p in (str(_ROOT), str(_ROOT / "legacy")):
         sys.path.insert(0, _p)
 
 from app import app_config  # noqa: E402
+from app.sponsor_servers import SponsorServers  # noqa: E402
 
 # ---- 路径（与原 pyw 第 60-71 行一致）----
 if getattr(sys, "frozen", False):
@@ -129,6 +130,7 @@ class UiBridge(QObject):
         self.danmaku_cfg: dict = {"enabled": False}
         self.subtitle_cfg: dict = {"enabled": False}
         self._load_plugin_configs()
+        self.servers = SponsorServers(CONFIG_DIR, self.sponsor_cfg.get("server"), self._log)
 
         if ENV_PATH.exists():
             try:
@@ -169,6 +171,7 @@ class UiBridge(QObject):
         """设置页保存后由 QML 调用：重读 4 份 conf，刷新所有开关状态。"""
         self.general_cfg = app_config.load_config(CONFIG_DIR)
         self._load_plugin_configs()
+        self.servers.set_enabled(self._get_skip())
         self._notify_switches()
         self._log("[*] 设置已重新载入（播放下一个视频生效）")
 
@@ -263,6 +266,7 @@ class UiBridge(QObject):
 
     def _set_skip(self, v):
         self.sponsor_cfg["enabled"] = bool(v)
+        self.servers.set_enabled(v)
         try:
             from sponsorblock import save_config
             save_config(CONFIG_DIR, self.sponsor_cfg)
@@ -625,15 +629,8 @@ class UiBridge(QObject):
         if not self.sponsor_cfg.get("enabled", True):
             return []
         try:
-            from sponsorblock import (
-                fetch_segments, filter_segments, active_categories, CATEGORY_TIERS,
-            )
-            raw = fetch_segments(
-                bvid, cid,
-                server=self.sponsor_cfg.get("server"),
-                timeout=self.sponsor_cfg.get("timeout"),
-                log=self._log,
-            )
+            from sponsorblock import filter_segments, active_categories, CATEGORY_TIERS
+            raw = self.servers.fetch(bvid, cid, self.sponsor_cfg.get("timeout"))
             tiers = self.sponsor_cfg.get("category_tiers") or dict(CATEGORY_TIERS)
             return filter_segments(
                 raw,

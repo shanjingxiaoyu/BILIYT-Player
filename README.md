@@ -4,8 +4,9 @@
 > 支持 B 站 DASH 直链、杜比视界、HDR 动态映射、YouTube 最高 4K 流、
 > **UP 主广告自动跳过**、**B 站弹幕**、**原生字幕（CC / AI）**。
 >
-> **v4.0：界面已从 tkinter 迁移到 PySide6 + QML**，Fluent 2 原生观感 + 弹簧动效，
-> 独立设置页面、系统托盘、开机自启、可调画质上限。详见 [MIGRATION.md](MIGRATION.md)。
+> **v4.1.0：恢复广告跳过，支持自动测速和手动选服。** 打开「设置 → 跳过服务器」，
+> 点击任意节点卡片后保存即可指定服务器。默认每周自动测速，升级无需删除旧配置。
+> [下载 Windows x64 便携包](https://github.com/shierpuzi/BILIYT-Player/releases/latest/download/BiliYTPlayer.zip) · [更新记录](https://github.com/shierpuzi/BILIYT-Player/releases)
 
 ## 架构
 
@@ -13,7 +14,7 @@
 bili_yt_player_qml.py    GUI 入口（PySide6 + QML），剪贴板监听 + 工作线程
 ui/bridge.py             业务层 ↔ QML 信号桥（线程安全）
 ui/Main.qml              主窗口：状态日志 / 播放历史 / 开关 / 按钮
-ui/settings/             FluentUI 风格独立设置页面（6 页签）
+ui/settings/             FluentUI 风格独立设置页面（7 页签）
 ui/CloseDialog.qml       关闭询问（关闭程序 / 最小化到托盘）
 ui/euikit/               EUIKit 5 个弹簧组件
 app/app_config.py        general.conf（关闭行为 / 自启 / 画质）
@@ -23,7 +24,8 @@ app/tray.py              系统托盘
 
 legacy/bili_yt_player.pyw  旧 tkinter 入口（保留，可回退）
 legacy/bili_clipboard_dolby.py 后端核心：B 站 API 鉴权 / WBI 签名 / DASH 流提取 / mpv 启动参数
-legacy/sponsorblock.py   广告跳过：片段查询 / 过滤 / 载荷构造 / 内嵌 Lua 跳过脚本
+app/sponsor_servers.py   社区节点清单 / 测速选服 / 哈希片段查询与回退
+legacy/sponsorblock.py   广告跳过：过滤 / 载荷构造 / 内嵌 Lua 跳过脚本
 legacy/danmaku.py        弹幕：下载 / deflate 解压 / XML 解析 / ASS 转换 / 缓存
 legacy/subtitle.py       原生字幕（CC / AI）：查询 / 下载 / ASS 转换
 legacy/mpv_osc.py        受管 OSC：给 osc.lua 打补丁（彩色进度条 + 去广告时长）
@@ -43,8 +45,8 @@ config/*.conf            各配置文件的参考副本
 ## 使用
 
 1. 从 **Releases** 下载二进制包（包含 `BiliYTPlayer.exe` + `mpv-portable/`）
-2. 解压后双击 `BiliYTPlayer.exe`
-3. 复制 B 站 / YouTube 视频链接到剪贴板，自动播放
+2. 先从托盘退出旧版，完整解压后双击 `BiliYTPlayer.exe`，不要单独移动 EXE
+3. B 站播放需先在「设置 → B站账号」配置有效登录状态。复制 B 站 / YouTube 视频链接到剪贴板即可播放
 4. 主窗口有三个开关（广告跳过 / 弹幕 / 原生字幕）与「设置…」按钮
 5. mpv 快捷键：`q` 退出、`f` 全屏、`` ` `` 查看渲染统计、`n` 跳到下一广告片段、`Enter` 撤销跳过
 
@@ -64,15 +66,16 @@ config/*.conf            各配置文件的参考副本
 
 ### 设置页面
 
-独立的 Fluent 风格设置窗口（左侧页签 + 右侧卡片），6 个页签：
+独立的 Fluent 风格设置窗口（左侧页签 + 右侧卡片），7 个页签：
 
 | 页签 | 内容 |
 |------|------|
 | **通用** | 「点击 × 之后」→ 关闭程序 / 最小化到托盘；是否弹询问框；**开机自启** |
-| **播放** | **画质上限**（自动 / 8K / 杜比视界 / HDR / 4K / 1080P60 / … / 360P） |
+| **画质** | **画质上限**（自动 / 8K / 杜比视界 / HDR / 4K / 1080P60 / … / 360P） |
 | **弹幕** | 不透明度、字号、存活时长、显示区域、描边、字体、屏蔽词与屏蔽类型、清空缓存 |
 | **字幕** | 对齐位置（九宫格）、距边距离、字号、颜色、边框样式、恢复默认 |
 | **广告跳过** | 11 个分类逐档选择（自动 / 手动 / 仅进度条 / 禁用）+ 色彩预览、撤销窗口、最短片段 |
+| **跳过服务器** | 测试节点、周期设置、自动最快、点击卡片指定节点或输入 HTTPS 地址 |
 | **B站账号** | SESSDATA 填写与在线校验（脱敏显示当前状态） |
 
 ### 关闭行为
@@ -124,8 +127,15 @@ python -m PyInstaller --noconfirm bili_yt_player.spec
 
 ## 广告自动跳过（BilibiliSponsorBlock）
 
-数据来自 [BilibiliSponsorBlock](https://github.com/hanydd/BilibiliSponsorBlock) 的公共服务器
-[bsbsb.top](https://www.bsbsb.top)，由网友标注片段。
+数据来自 [BilibiliSponsorBlock 社区](https://github.com/BilibiliSponsorBlock/plugin) 的众包标注。
+播放器仅向节点查询 BV 号 SHA-256 的前四位，在本地精确匹配 BV 号与分 P 的 CID，不发送 B 站 Cookie。
+
+### 设置 → 跳过服务器
+
+- 默认自动选择片段查询最快的可用节点，每周后台重测。可改为每次启动、每天、每 3 天、每 30 天或仅手动。
+- 「测试全部节点」会刷新 [社区 v4 清单](https://nkbe.top/bilisponsorblock/servers.v4.json)，依次检测每个节点的 `/api/ready` 和 `/api/skipSegments/0000`。网络故障时使用有效缓存或内置快照。协议筛选只影响显示。
+- 点击节点卡片即可切换为手动模式并填入地址，也可自填兼容社区接口的 HTTPS 地址。点击「保存」生效；「重测」和「复制」不会改变选择。手选节点故障时，本次会尝试其他社区节点，下个视频仍优先使用手选地址。所有节点失败也不阻止播放。
+- 旧版默认地址自动迁移，旧的自定义 HTTPS 地址保留为手动模式。选择和测速记录分别存放在 `%APPDATA%\BiliYTPlayer` 下的 `sponsor_servers.json` 和 `sponsor_servers_cache.json`。关闭广告跳过会停止自动测速。
 
 **交互顺序：先跳过，再提示。** 进入广告片段立即跳过，随后在画面上显示提示与倒计时；
 倒计时内按 **Enter** 可撤销这次跳过（回到原位置，且该片段本次不再自动跳过）。
@@ -149,7 +159,7 @@ python -m PyInstaller --noconfirm bili_yt_player.spec
 
 ### 修改配置
 
-GUI 主窗口的 **「跳过设置…」** 按钮可逐类选择档位，并调整提示开关、撤销窗口、
+**「设置 → 广告跳过」** 页面可逐类选择档位，并调整提示开关、撤销窗口、
 最短片段长度与配色预览。**保存后播放下一个视频即生效**，无需重启。
 
 也可直接编辑 `%APPDATA%\BiliYTPlayer\sponsorblock.conf`（首次运行自动生成，
@@ -265,6 +275,11 @@ GUI 主窗口的 **「跳过设置…」** 按钮可逐类选择档位，并调�
 
 ```bash
 python -m unittest discover -s legacy/tests -t .
+python _verify_sponsor_servers.py  # 离线：清单、查询、选服、回退、超时和迁移
+python _verify_settings.py         # 两种主题、卡片点击、复制/重测、保存与回读
+python _verify_theme.py
+python _verify_integration.py      # 需要本机已配置 B 站账号
+python _verify_playback_chain.py BV12nSczHEFQ  # 联网，需要有效登录状态
 ```
 
 三处**真实 mpv 校验**不可省略（纯文本断言抓不到这些）：
@@ -290,7 +305,7 @@ python -m unittest discover -s legacy/tests -t .
 | `osc_base.lua` | `legacy/osc_base.lua` | 取自 mpv 的 `player/lua/osc.lua`（mpv 项目为 LGPLv2.1+ / GPLv2+），commit `af9c81fa1`，仅作运行时打补丁的基线 |
 | mpv | `mpv-portable/mpv.exe` | 由 Releases 单独分发，**不在本仓库中** |
 | yt-dlp | `mpv-portable/yt-dlp.exe` | 由 Releases 单独分发，**不在本仓库中** |
-| BilibiliSponsorBlock 数据 | `bsbsb.top` | 仅调用其公开 API，不包含其代码 |
+| BilibiliSponsorBlock 数据 | [社区节点清单](https://github.com/BilibiliSponsorBlock/server_list) | 调用公开 API，随包附带 v4 清单快照 |
 
 本仓库**未**引入 `biliass` / `yt-dlp-danmaku`（详见「关键设计」）。
 本仓库自身尚未声明 LICENSE。

@@ -41,6 +41,9 @@ def main():
     from ui.settings_bridge import SettingsBridge
 
     # ---------- 1. bridge 构造与配置读回 ----------
+    import ui.bridge as bridge_mod
+    tmpdir = Path(tempfile.mkdtemp(prefix="biliyt_it_"))
+    bridge_mod.CONFIG_DIR = tmpdir  # ENV_PATH stays read-only; never write into the installed app.
     bridge = UiBridge()
     check("UiBridge 构造", bridge is not None)
     check("SESSDATA 已读到（本机已配置）", bool(bridge.sessdata))
@@ -94,31 +97,23 @@ def main():
           bridge.task_queue.get_nowait() == ("bili", "BV1test"))
 
     # ---------- 4. 关闭行为落盘 ----------
-    tmpdir = Path(tempfile.mkdtemp(prefix="biliyt_it_"))
     from app import app_config
-    real_cfg_dir = bridge.__class__.__module__ and None
-    import ui.bridge as bridge_mod
-    old_dir = bridge_mod.CONFIG_DIR
-    bridge_mod.CONFIG_DIR = tmpdir
-    try:
-        cfg = app_config.load_config(tmpdir)
-        check("general.conf 首建默认值",
-              cfg["close_action"] == "ask" and cfg["ask_on_close"] is True
-              and cfg["quality"] == "auto" and cfg["autostart_mode"] == "none", str(cfg))
+    cfg = app_config.load_config(tmpdir)
+    check("general.conf 首建默认值",
+          cfg["close_action"] == "ask" and cfg["ask_on_close"] is True
+          and cfg["quality"] == "auto" and cfg["autostart_mode"] == "none", str(cfg))
 
-        bridge.general_cfg = cfg
-        bridge.saveCloseChoice("tray", True)
-        cfg2 = app_config.load_config(tmpdir)
-        check("saveCloseChoice('tray', remember=True) 落盘",
-              cfg2["close_action"] == "tray" and cfg2["ask_on_close"] is False, str(cfg2))
+    bridge.general_cfg = cfg
+    bridge.saveCloseChoice("tray", True)
+    cfg2 = app_config.load_config(tmpdir)
+    check("saveCloseChoice('tray', remember=True) 落盘",
+          cfg2["close_action"] == "tray" and cfg2["ask_on_close"] is False, str(cfg2))
 
-        bridge.general_cfg = cfg2
-        bridge.saveCloseChoice("close", False)
-        cfg3 = app_config.load_config(tmpdir)
-        check("saveCloseChoice('close', remember=False) 回到询问",
-              cfg3["close_action"] == "close" and cfg3["ask_on_close"] is True, str(cfg3))
-    finally:
-        bridge_mod.CONFIG_DIR = old_dir
+    bridge.general_cfg = cfg2
+    bridge.saveCloseChoice("close", False)
+    cfg3 = app_config.load_config(tmpdir)
+    check("saveCloseChoice('close', remember=False) 回到询问",
+          cfg3["close_action"] == "close" and cfg3["ask_on_close"] is True, str(cfg3))
 
     # ---------- 5. 画质偏好传导 ----------
     for pref, want_qn, want_max in (("auto", 126, 0), ("64", 64, 64), ("120", 120, 120)):
@@ -153,12 +148,12 @@ def main():
     # ---------- 8. 设置页 Bridge ----------
     sb = SettingsBridge(tmpdir)
     snap = sb.snapshot()
-    check("SettingsBridge.snapshot 含 6 段",
-          all(k in snap for k in ("general", "danmaku", "subtitle", "sponsor", "account", "meta")),
+    check("SettingsBridge.snapshot 含 7 段",
+          all(k in snap for k in ("general", "danmaku", "subtitle", "sponsor", "sponsorServers", "account", "meta")),
           str(sorted(snap.keys())))
     meta = snap.get("meta") or {}
     check("meta 有画质选项", "quality" in meta or "qualityOptions" in meta, str(sorted(meta.keys())))
-    for page in ("general", "playback", "danmaku", "subtitle", "sponsor", "account"):
+    for page in ("general", "playback", "danmaku", "subtitle", "sponsor", "sponsorServers", "account"):
         check(f"pageData('{page}') 可取", isinstance(sb.pageData(page), dict))
 
     # ---------- 9. QML 全链路加载 ----------
@@ -166,8 +161,9 @@ def main():
     # 见 bili_yt_player_qml.py 的说明：addImportPath(ui) 会让 ui/ 被模块化加载一次，
     # 与文件内的相对 import 冲突，导致主题单例求值两次、ComboBox 全部塌成 0。
     bridge2 = UiBridge()
-    sb2 = SettingsBridge(tmpdir)          # 必须持引用：setContextProperty 不接管所有权，
+    sb2 = SettingsBridge(tmpdir, servers=bridge2.servers)          # 必须持引用：setContextProperty 不接管所有权，
                                           # 被 GC 后 QML 侧会看到 null
+    check("播放与设置共享选服实例", bridge2.servers is sb2.servers)
     engine.rootContext().setContextProperty("bridge", bridge2)
     engine.rootContext().setContextProperty("settingsBridge", sb2)
 
@@ -197,15 +193,15 @@ def main():
     page_keys = sw.property("pageKeys")
     if hasattr(page_keys, "toVariant"):        # QML 的 JS 数组到 Python 是 QJSValue
         page_keys = page_keys.toVariant()
-    check("SettingsWindow 6 个 pageKey",
-          len(page_keys or []) == 6, str(page_keys))
+    check("SettingsWindow 7 个 pageKey",
+          page_keys == ["general", "playback", "danmaku", "subtitle", "sponsor", "sponsorServers", "account"], str(page_keys))
 
     # ---------- 10. 每个页签都能切过去（真实渲染） ----------
-    for page in ("general", "playback", "danmaku", "subtitle", "sponsor", "account"):
+    for page in ("general", "playback", "danmaku", "subtitle", "sponsor", "sponsorServers", "account"):
         sw.setProperty("initialPage", page)
         sw.open()
         app.processEvents()
-        check(f"设置页切到 {page} 无异常", sw.property("visible") is True)
+        check(f"设置页切到 {page} 无异常", sw.property("visible") is True and sw.property("currentKey") == page)
     sw.setProperty("visible", False)
 
     # ---------- 汇总 ----------

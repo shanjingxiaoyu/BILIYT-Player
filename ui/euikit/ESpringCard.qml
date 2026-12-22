@@ -53,6 +53,8 @@ Item {
 
     ColumnLayout {
         id: contentLayout
+        // 子按钮优先处理点击；文字和留白则交给下层卡片的 MouseArea。
+        z: root.clickable ? 1 : 0
         anchors.fill: parent
         anchors.margins: root.padding
         spacing: 8
@@ -84,9 +86,8 @@ Item {
         onEntered: if (root.hoverLift) { liftAnim.to = -2; liftAnim.restart() }
         onExited: if (root.hoverLift) { liftAnim.to = 0; liftAnim.restart() }
         onPressed: if (root.clickable) pressTx.yScale = root.pressedScale
-        onReleased: {
-            if (root.clickable) { restorePress.restart(); root.clicked() }
-        }
+        onReleased: if (root.clickable) restorePress.restart()
+        onClicked: root.clicked()
         onCanceled: if (root.clickable) restorePress.restart()
     }
 

@@ -53,6 +53,15 @@ SettingsWindow {
             if (name === "danmaku") return wrapper.danmakuCfg
             if (name === "subtitle") return wrapper.subtitleCfg
             if (name === "sponsor") return wrapper.sponsorCfg
+            if (name === "sponsorServers") {
+                const nodes = [
+                    {url: "https://fast.example.org", role: "mirror", mode: "read-only", ipStack: "All", region: "CN", provider: "示例镜像", status: "ok", ready: 61, latency: 32},
+                    {url: "https://primary.example.org", role: "primary", ipStack: "IPv4", status: "ok", ready: 93, latency: 58},
+                    {url: "https://v6.example.org", role: "mirror", ipStack: "IPv6", status: "fail", error: "超时"}
+                ]
+                return { mode: "auto", period: 7, nodes: nodes, current: nodes[0], best: nodes[0].url,
+                         last: "2026-12-17 12:00", nextTest: "2026-12-24 12:00", source: "模拟清单", updatedAt: "2026-12-17" }
+            }
             return ({})
         }
         function reloadAccount() { return wrapper.accountCfg }

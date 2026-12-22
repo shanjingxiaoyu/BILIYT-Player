@@ -55,7 +55,7 @@ bridge = SettingsBridge(cfg_dir, log=lambda _m: None)
 app._keep = bridge
 
 engine = QQmlApplicationEngine()
-engine.addImportPath(str(ROOT / "ui"))
+
 engine.rootContext().setContextProperty("settingsBridge", bridge)
 engine.rootContext().setContextProperty("__forceScheme", SCHEME)
 
@@ -90,7 +90,7 @@ def walk(obj, out):
 
 def run_checks():
     # 逐个页签切过去，把「看得见且真能弹」的 ComboBox 数出来
-    pages = ["general", "playback", "subtitle", "sponsor"]
+    pages = ["general", "playback", "subtitle", "sponsor", "sponsorServers"]
     summary = []
     for key in pages:
         win.setProperty("currentKey", key)
@@ -106,7 +106,7 @@ def run_checks():
         summary.append((key, len(combos), len(usable), counts))
         # 每页至少要有 ComboBox 且全部可用（StackLayout 里非当前页会是 0，所以
         # 只在切到该页后统计）
-        if key in ("general", "playback", "subtitle", "sponsor"):
+        if key in ("general", "playback", "subtitle", "sponsor", "sponsorServers"):
             check(f"{key} 页 ComboBox 可用 ({len(usable)}/{len(combos)})",
                   len(combos) > 0 and len(usable) == len(combos),
                   f"counts={counts}")
@@ -122,6 +122,9 @@ def run_checks():
     else:
         check("画质下拉存在", False, "找不到 qualityCombo")
 
+    for name, count in (("serverMode", 2), ("serverPeriod", 6)):
+        found = win.findChild(QObject, name)
+        check(f"服务器 {name} 有 {count} 项", found is not None and found.property("count") == count)
     win.setProperty("currentKey", "sponsor")
     app.processEvents()
     QTimer.singleShot(600, after_sponsor)
@@ -173,6 +176,28 @@ def after_sponsor():
 
 
 def do_shot():
+    if PAGE == "sponsorServers":
+        page = win.page(PAGE)
+        check("服务器页处于可见状态", page.property("visible"))
+        check("服务器页加载非空列表", page.property("filteredCount") > 0)
+        if SCHEME == "light":
+            win.resize(800, 540)
+            page.choose("https://a-very-long-server-hostname.example.org")
+            app.processEvents()
+            QTimer.singleShot(400, save_shot)
+            return
+    save_shot()
+
+
+def save_shot():
+    if PAGE == "sponsorServers":
+        for name in ("serverMode", "serverPeriod", "testAllServers", "serverAddress"):
+            control = win.findChild(QObject, name)
+            if name == "serverAddress" and SCHEME != "light":
+                continue
+            check(name + " 可见且未超出窗口右边界", control.isVisible() and control.width() > 0 and
+                  control.mapToScene(control.boundingRect().topRight()).x() <= win.width())
+        check("新页面无 QML 警告", not any("SponsorServerPage" in w for w in warnings), str(warnings[:3]))
     img = win.grabWindow()
     ok = img.save(str(OUT))
     check(f"截图落盘 {OUT.name}", ok and OUT.is_file() and OUT.stat().st_size > 2000,

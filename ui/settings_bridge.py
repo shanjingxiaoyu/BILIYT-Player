@@ -129,20 +129,29 @@ class SettingsBridge(QObject):
     sessionStatus = Signal(bool, str)  # SESSDATA 校验结果（成功, 说明）
     themeChanged = Signal(str)        # 主题被保存并应用后 emit（规范化后的 light/dark/system）
 
-    def __init__(self, config_dir: Path, log=None) -> None:
+    serverStateChanged = Signal()
+    serverTestProgress = Signal(int, int, bool)
+
+    def __init__(self, config_dir: Path, log=None, servers=None) -> None:
         super().__init__()
         self.config_dir = Path(config_dir)
         self.log = log or (lambda _m: None)
         # 可注入的 SESSDATA 校验器；自检脚本用它绕开网络
         self._validator = None
+        if servers is None:  # standalone preview/test, never schedule network access
+            from app.sponsor_servers import SponsorServers
+            servers = SponsorServers(self.config_dir, _mod("sponsorblock").load_config(self.config_dir).get("server"))
+        self.servers = servers
+        servers.changed.connect(self.serverStateChanged)
+        servers.progress.connect(self.serverTestProgress)
 
     # ---------------------------------------------------------------- 读 ----
 
     @Slot(result="QVariant")
     def snapshot(self):
-        """一次取全量：4 个页签的数据 + 下拉选项。窗口打开/切页时调用。"""
+        """一次取全量：设置数据和下拉选项。窗口打开/切页时调用。"""
         return {name: self._section(name) for name in
-                ("general", "danmaku", "subtitle", "sponsor", "account", "meta")}
+                ("general", "danmaku", "subtitle", "sponsor", "sponsorServers", "account", "meta")}
 
     @Slot(str, result="QVariant")
     def pageData(self, name: str):
@@ -173,6 +182,33 @@ class SettingsBridge(QObject):
 
     def _subtitle(self) -> dict:
         return _mod("subtitle").load_config(self.config_dir, self.log)
+
+    def _sponsorServers(self):
+        return self.servers.snapshot()
+
+    @Slot("QVariant", result="QVariant")
+    def saveSponsorServers(self, data):
+        result = self.servers.save(_as_dict(data))
+        if result["ok"]:
+            self.configChanged.emit()
+        return result
+
+    @Slot(result="QVariant")
+    def refreshServerList(self):
+        return self.servers.start("refresh")
+
+    @Slot(result="QVariant")
+    def testAllServers(self):
+        return self.servers.start("all")
+
+    @Slot(str, result="QVariant")
+    def testServer(self, url):
+        return self.servers.start("single", url)
+
+    @Slot(str)
+    def copyServerAddress(self, url):
+        from PySide6.QtGui import QGuiApplication
+        QGuiApplication.clipboard().setText(url)
 
     def _sponsor(self) -> dict:
         sb = _mod("sponsorblock")

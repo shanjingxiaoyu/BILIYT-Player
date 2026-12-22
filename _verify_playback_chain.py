@@ -9,6 +9,7 @@
 import os
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
@@ -35,9 +36,20 @@ def main():
     import ui.bridge as bmod
     import bili_clipboard_dolby as B
 
+    # Keep the existing login path, but write all test settings/caches to a fresh directory.
+    tmp = tempfile.TemporaryDirectory(prefix="biliyt_playback_")
+    bmod.CONFIG_DIR = Path(tmp.name)
     bridge = UiBridge()
     logs = []
     bridge.logLine.connect(lambda s: (logs.append(s), print("   |", s)))
+
+    # 社区片段只依赖公开 BV/CID。即使账号过期也要单独验证这条链路。
+    bv = sys.argv[1] if len(sys.argv) > 1 else "BV1GJ411x7h7"
+    if bv == "BV12nSczHEFQ":
+        segments = bridge._fetch_sponsor_segments(bv, 44646009592)
+        check("社区接口返回可自动跳过的赞助片段", any(
+            seg["category"] == "sponsor" and seg["tier"] == "auto" for seg in segments),
+            str([(seg["start"], seg["end"]) for seg in segments]))
 
     # ---- 真实鉴权 ----
     from bili_clipboard_dolby import init_bili_session, find_player
@@ -50,8 +62,6 @@ def main():
     except Exception as e:
         check("B 站鉴权成功", False, str(e))
         return finish()
-
-    bv = sys.argv[1] if len(sys.argv) > 1 else "BV1GJ411x7h7"
 
     # ---- 替换 launch_player 记录参数 ----
     captured = {}
@@ -90,6 +100,10 @@ def main():
     joined = "\n".join(logs)
     check("日志含画质行", "[+] 画质:" in joined)
     check("日志含 SponsorBlock 结果", "SponsorBlock:" in joined)
+    if bv == "BV12nSczHEFQ":
+        ads = [seg for seg in captured.get("segs") or [] if seg["category"] == "sponsor"]
+        check("指定样例命中实际赞助片段并传至 mpv", bool(ads),
+              str([(seg["start"], seg["end"], seg["tier"]) for seg in ads]))
 
     # ---- PGC（番剧）链路 ----
     print("\n-- PGC 番剧链路（此前 -404 完全播不了）--")

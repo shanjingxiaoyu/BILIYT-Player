@@ -443,28 +443,29 @@ def verify_render():
     env["QT_QPA_PLATFORM"] = "windows"
     env["QT_QPA_FONTDIR"] = r"C:\Windows\Fonts"
 
-    for scheme in ("light", "dark"):
-        out = ROOT / f"_settings_general_{scheme}.png"
+    for key, scheme in (("general", "light"), ("general", "dark"),
+                        ("sponsorServers", "light"), ("sponsorServers", "dark")):
+        out = ROOT / f"_settings_{key}_{scheme}.png"
         if out.exists():
             out.unlink()
         # 用真实 SettingsBridge 注入后再截图 —— 桩数据只是 QML 原生 JS 对象，
         # 永远「数据是好的」，测不出「真实 bridge → QML QJSValue」通路的毛病
         # （ComboBox 全空那个 bug 就是这么漏掉的）。
-        cmd = [sys.executable, str(real), "general", str(out), scheme]
+        cmd = [sys.executable, str(real), key, str(out), scheme]
         try:
             proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", timeout=120)
             blob = (proc.stdout or "") + (proc.stderr or "")
         except subprocess.TimeoutExpired:
-            check(f"渲染 {scheme} 未超时", False, "120s 未结束")
+            check(f"渲染 {key} {scheme} 未超时", False, "120s 未结束")
             continue
         loaded = "LOAD FAIL" not in blob
         saved = out.is_file() and out.stat().st_size > 2000
         combos_ok = "ALL PASS" in blob
-        check(f"渲染 {scheme} LOAD 成功", loaded, blob.strip().splitlines()[:3])
-        check(f"渲染 {scheme} ComboBox 全部可用（真实 bridge）", combos_ok,
+        check(f"渲染 {key} {scheme} LOAD 成功", loaded, blob.strip().splitlines()[:3])
+        check(f"渲染 {key} {scheme} ComboBox 全部可用（真实 bridge）", combos_ok,
               [ln for ln in blob.splitlines() if ln.startswith("FAIL")][:4])
-        check(f"渲染 {scheme} 截图落盘", saved,
+        check(f"渲染 {key} {scheme} 截图落盘", saved,
               f"size={out.stat().st_size if out.exists() else 0}")
         if saved:
             print(f"      截图: {out}")
@@ -511,7 +512,8 @@ def verify_qml_roundtrip(cfg_dir: Path):
     # 各页 save()：读到的值应与桩前的 conf 默认值一致并成功落盘
     for page_name, conf_name in (("general", "general.conf"), ("playback", "general.conf"),
                                  ("danmaku", "danmaku.conf"), ("subtitle", "subtitle.conf"),
-                                 ("sponsor", "sponsorblock.conf")):
+                                 ("sponsor", "sponsorblock.conf"),
+                                 ("sponsorServers", "sponsor_servers.json")):
         page = win.page(page_name) if hasattr(win, "page") else None
         ok = page is not None
         check(f"{page_name} 页可取到", ok, "win.page() 返回 null")
@@ -526,6 +528,82 @@ def verify_qml_roundtrip(cfg_dir: Path):
         ok_status = page.property("statusOk")
         check(f"{page_name} 页 save() 成功", ok_status is True, f"status={status!r}")
         check(f"{page_name} 页写入了 {conf_name}", (cfg_dir / conf_name).is_file(), conf_name)
+
+    # 新页：实际通过 QML 选择、编辑、保存、重载；未保存的表单不被进度刷新覆盖。
+    win.setProperty("currentKey", "sponsorServers")
+    win.show()
+    app.processEvents()
+    server = win.page("sponsorServers")
+    address = server.findChildren(object, "serverAddress")[0]
+    period = server.findChildren(object, "serverPeriod")[0]
+    mode = server.findChildren(object, "serverMode")[0]
+    button = server.findChildren(object, "testAllServers")[0]
+    before = read(cfg_dir / "sponsorblock.conf")
+    eq("默认自动最快 / 每周", (mode.property("currentIndex"), period.property("currentIndex")), (0, 3))
+    nodes = bridge.pageData("sponsorServers")["nodes"]
+    check("快照节点已加载", bool(nodes))
+    for i, stack in enumerate(("", "All", "IPv4", "IPv6")):
+        server.setProperty("filterIndex", i)
+        eq(f"节点筛选 {stack or '全部'}", server.property("filteredCount"),
+           sum(not stack or node["ipStack"] == stack for node in nodes))
+    # Use real Qt mouse events, not a direct choose() call: the card must not swallow
+    # clicks on its action buttons. Stub clipboard/network actions for this test.
+    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtTest import QTest
+    from unittest.mock import patch
+
+    def visual_items(item):
+        for child in item.childItems():
+            yield child
+            yield from visual_items(child)
+
+    server.setProperty("filterIndex", 0)
+    QTest.qWait(250)
+    url = nodes[1]["url"]
+    card = next(o for o in visual_items(server) if o.objectName() == "serverNode:" + url)
+    server.setProperty("contentY", card.mapToItem(server, QPointF()).y() - 110)
+    QTest.qWait(50)
+    actions = {o.property("text"): o for o in visual_items(card) if o.inherits("QQuickAbstractButton")}
+    eq("节点卡片仅保留重测和复制", sorted(actions), sorted(["重测", "复制"]))
+
+    def click(item, pos=None):
+        point = item.mapToScene(pos or item.boundingRect().center()).toPoint()
+        QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, point)
+        QTest.qWait(50)
+
+    with patch.object(bridge.servers, "start", return_value={"ok": True, "msg": ""}) as test, \
+            patch.object(SettingsBridge, "copyServerAddress") as copy:
+        click(actions["重测"])
+        check("重测仅测试本节点", test.call_args is not None and test.call_args.args == ("single", url))
+        click(actions["复制"])
+        check("复制仅复制本节点", copy.called and copy.call_args.args[-1] == url)
+    eq("两个按钮都不改变选择", (mode.property("currentIndex"), address.property("text")), (0, ""))
+    click(card, QPointF(48, 20))
+    eq("点击节点地址回填手动地址", (mode.property("currentIndex"), address.property("text")), (1, url))
+    eq("选择后回到顶部且未直接保存", (server.property("contentY"), bridge.servers.cfg["mode"]), (0, "auto"))
+    other = next(o for o in visual_items(server) if o.objectName() == "serverNode:" + nodes[0]["url"])
+    server.setProperty("contentY", other.mapToItem(server, QPointF()).y() - 120)
+    QTest.qWait(50)
+    click(other, QPointF(other.width() / 2, 30))
+    eq("点击节点空白处改选服务器", address.property("text"), nodes[0]["url"])
+    period.setProperty("currentIndex", 5)
+    address.setProperty("text", "https://custom.example.org/")
+    bridge.servers.job, bridge.servers.done, bridge.servers.total = "all", 2, 5
+    bridge.servers.changed.emit()
+    app.processEvents()
+    eq("测速进度展示且禁止重复测试", (button.property("text"), button.property("enabled")), ("正在测速 2/5", False))
+    bridge.servers.job = ""
+    bridge.servers.changed.emit()
+    server.save()
+    app.processEvents()
+    eq("进度更新后手填和周期仍可保存", SettingsBridge(cfg_dir).servers.cfg,
+       {"mode": "manual", "url": "https://custom.example.org", "period": -1})
+    address.setProperty("text", "http://localhost")
+    server.save()
+    check("拒绝非法地址并保留上次选择", not server.property("statusOk") and
+          bridge.servers.cfg["url"] == "https://custom.example.org")
+    eq("选服不改广告分类文件", read(cfg_dir / "sponsorblock.conf"), before)
+    win.hide()
 
     # 抽查几个字段（写错字段名的话这里会读到 None）
     eq("QML 保存后 danmaku.conf 有 font_size_ratio",
@@ -604,7 +682,7 @@ def verify_qml_roundtrip(cfg_dir: Path):
                   if c.property("count") > 0 and c.property("implicitHeight") > 0]
         return len(found), len(usable), sorted({c.property("count") for c in found})
 
-    for key, want_min in (("general", 1), ("playback", 1), ("subtitle", 1)):
+    for key, want_min in (("general", 1), ("playback", 1), ("subtitle", 1), ("sponsorServers", 2)):
         n, ok_n, counts = combos_usable_on(key)
         check(f"{key} 页 ComboBox 全部可用（{ok_n}/{n}）",
               n >= want_min and ok_n == n, f"counts={counts}")

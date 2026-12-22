@@ -1,7 +1,7 @@
 # ==============================================================================
 # BiliYTPlayer — SponsorBlock（广告跳过）配置 【参考副本】
 #
-# 数据来源：https://bsbsb.top  （BilibiliSponsorBlock 公共服务器）
+# 数据来源：BilibiliSponsorBlock 社区节点（设置 → 跳过服务器）
 #
 # 播放器实际读取的是（缺失时自动生成）：
 #   %APPDATA%\BiliYTPlayer\sponsorblock.conf
@@ -32,8 +32,8 @@ undo_seconds = 3.0
 # 短于该秒数的片段忽略（防止抖动）
 min_duration = 1.0
 
-# API 服务器地址
-server = https://bsbsb.top
+# 旧版兼容字段，仅首次迁移读取。新版服务器选择保存在 sponsor_servers.json。
+server =
 
 # 查询超时（秒）。建议不超过 3，否则会拖慢起播
 timeout = 2.5

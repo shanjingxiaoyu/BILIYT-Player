@@ -79,51 +79,30 @@ def main():
 
     # ---- 4. Theme.dark 在 QML 里真的跟着变 ----
     engine = QQmlApplicationEngine()
-    engine.addImportPath(str(ROOT / "ui"))
-
-    from PySide6.QtQml import QQmlComponent
-    comp = QQmlComponent(engine, QUrl.fromLocalFile(str(ROOT / "ui" / "theme.qml")))
-    # theme.qml 是 singleton，不能直接实例化；改为加载一个读 Theme.dark 的小 QML
-    probe = ROOT / "_scratch" / "theme_probe.qml"
-    probe.write_text(
-        'import QtQuick\n'
-        'import ".."\n'
-        'QtObject { property bool isDark: Theme.dark; '
-        'property color cardColor: Theme.card }\n',
-        encoding="utf-8",
-    )
-    # 放到 ui/ 下才能 import ".."
-    target = ROOT / "ui" / "_theme_probe.qml"
-    target.write_text(
-        'import QtQuick\n'
-        'import "."\n'
-        'QtObject { property bool isDark: Theme.dark; '
-        'property color cardColor: Theme.card }\n',
-        encoding="utf-8",
-    )
-    try:
-        engine.load(QUrl.fromLocalFile(str(target)))
+    # Match the app's relative imports. Do not pre-load a singleton as a component,
+    # or leave temporary QML files in the packaged source tree.
+    engine.loadData(b'''import QtQuick
+import "."
+import "settings"
+QtObject {
+    property bool isDark: Theme.dark
+    property color cardColor: Theme.card
+    property bool serverDark: SettingsTheme.dark
+    property color serverCard: SettingsTheme.card
+}''', QUrl.fromLocalFile(str(ROOT / "ui" / "theme_probe.qml")))
+    check("主窗口和设置页主题加载", bool(engine.rootObjects()))
+    if engine.rootObjects():
         obj = engine.rootObjects()[-1]
-        try:
-            hints.setColorScheme(Qt.ColorScheme.Dark)
+        for color in (Qt.ColorScheme.Dark, Qt.ColorScheme.Light):
+            hints.setColorScheme(color)
             app.processEvents()
-            dark_val = obj.property("isDark")
-            dark_card = obj.property("cardColor")
-            hints.setColorScheme(Qt.ColorScheme.Light)
-            app.processEvents()
-            light_val = obj.property("isDark")
-            light_card = obj.property("cardColor")
-            check("Theme.dark 跟随 colorScheme 变为 True", dark_val is True, str(dark_val))
-            check("Theme.dark 跟随 colorScheme 变为 False", light_val is False, str(light_val))
-            check("Theme.card 随深浅色换色（不是死绑定）",
-                  str(dark_card) != str(light_card), f"{dark_card} vs {light_card}")
-        finally:
-            hints.setColorScheme(Qt.ColorScheme.Unknown)
-    finally:
-        try:
-            target.unlink()
-        except OSError:
-            pass
+            expected = color == Qt.ColorScheme.Dark
+            check(f"{color.name} 主窗口与设置页同步切换",
+                  obj.property("isDark") == obj.property("serverDark") == expected)
+            check(f"{color.name} 服务器卡片与主窗口配色一致",
+                  obj.property("cardColor") == obj.property("serverCard") and
+                  obj.property("serverCard").name() == ("#2b2b2b" if expected else "#ffffff"))
+        hints.setColorScheme(Qt.ColorScheme.Unknown)
 
     n = sum(1 for _, ok_, _ in results if ok_)
     print("\n" + "=" * 66)
